@@ -47,7 +47,7 @@ except ImportError:
     start_again_later()  # just after an update the new files can still be locked
     raise
 
-__version__ = "3.4.0"
+__version__ = "3.4.1"
 PORT_TRIES = 10  # ports 5000-5009: where browser-extension/background.js looks for the app
 GITHUB_REPO = "iqrarwaqas/Video-Labeler"
 
