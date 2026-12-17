@@ -311,10 +311,30 @@ def show_window() -> bool:
     """Bring the app's window to the front. False when there's none (the app runs in a browser tab)."""
     if window is None:
         return False
-    window.restore()
-    window.show()
-    window.on_top = True  # Windows blocks focus stealing, so raise the window this way
-    window.on_top = False
+    form = getattr(window, "native", None)  # the WinForms window, once it's shown
+    if form is None:
+        return True  # still opening: it comes up in front anyway
+    try:
+        import System.Windows.Forms as WinForms  # pythonnet; loaded by pywebview
+        from System import Action
+    except ImportError:
+        return True
+
+    def bring_up():
+        try:
+            if form.WindowState == WinForms.FormWindowState.Minimized:
+                form.WindowState = WinForms.FormWindowState.Normal
+            form.Show()
+            form.TopMost = True  # Windows blocks focus stealing, so raise the window this way
+            form.TopMost = False
+            form.Activate()
+        except Exception:  # noqa: BLE001 - an exception here would end the window's message loop
+            pass
+
+    # All of it on the window's own thread, queued: this runs on a request thread, and setting
+    # pywebview's window.on_top from here (TopMost, set without handing it to the window's thread)
+    # froze the app: the window waited for Python's lock while this thread waited for the window.
+    form.BeginInvoke(Action(bring_up))
     return True
 
 
