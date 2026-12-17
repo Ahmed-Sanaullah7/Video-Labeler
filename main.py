@@ -48,6 +48,7 @@ except ImportError:
     raise
 
 __version__ = "3.3.1"
+PORT_TRIES = 10  # ports 5000-5009: where browser-extension/background.js looks for the app
 GITHUB_REPO = "iqrarwaqas/Video-Labeler"
 
 # Where the app window keeps its local storage (theme and UI preferences).
@@ -303,13 +304,21 @@ def api_version():
 @app.post("/api/focus")
 def api_focus():
     """Called by a second copy of the app: bring this window to the front."""
+    return jsonify({"ok": True, "window": show_window()})
+
+
+def show_window() -> bool:
+    """Bring the app's window to the front. False when there's none (the app runs in a browser tab)."""
     if window is None:
-        return jsonify({"ok": True, "window": False})
+        return False
     window.restore()
     window.show()
     window.on_top = True  # Windows blocks focus stealing, so raise the window this way
     window.on_top = False
-    return jsonify({"ok": True, "window": True})
+    return True
+
+
+downloader.bring_to_front = show_window  # a video from the browser's Download button: ask in front
 
 
 @app.get("/api/update")
@@ -611,11 +620,14 @@ def main():
     args = parser.parse_args()
     browser_mode = args.browser or args.no_browser
 
-    if already_running(args.port):
+    # The app takes the first free port from --port on; the browser extension looks for it there.
+    ports = range(args.port, args.port + PORT_TRIES)
+    running = next((p for p in ports if already_running(p)), None)
+    if running:
         # Starting the app a second time (e.g. from the Start menu) just shows the running one.
-        url = f"http://127.0.0.1:{args.port}"
+        url = f"http://127.0.0.1:{running}"
         print(f"Video Speaker Labeler is already running: {url}")
-        if not focus_running(args.port) and not args.no_browser:
+        if not focus_running(running) and not args.no_browser:
             webbrowser.open(url)
         return
 
@@ -631,7 +643,7 @@ def main():
     elif args.import_file:
         parser.error("--import requires --videos")
 
-    port = args.port if port_is_free(args.host, args.port) else 0  # 0: let the OS pick a free port
+    port = next((p for p in ports if port_is_free(args.host, p)), 0)  # 0: let the OS pick one
     server = make_server(args.host, port, app, threaded=True)
     url = f"http://127.0.0.1:{server.server_port}"
     print(f"Open   : {url}")

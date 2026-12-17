@@ -40,7 +40,14 @@ const dl = {
   lastSearch: null,   // {count, notes, filtered}: what Find videos found for the searches
   folder: "",
   elapsed: 0,
+  last: "",           // when the last run on this list was recorded (its statuses are on screen)
+  jobId: null,        // the download on screen (a new id: one started meanwhile, e.g. from the browser)
+  idleTimer: null,    // looks for downloads started from the browser while none is on screen
+  settingsTimer: null,
 };
+// The settings videos sent from the browser use: saved as they change, not only on Start.
+const DL_SETTINGS = ["dl-reuse", "dl-audio-format", "dl-quality", "dl-workers", "dl-h264", "dl-playlists",
+  "dl-retries", "dl-timeout", "dl-limit", "dl-cookies", "dl-output"];
 
 // ---------------------------------------------------------------- helpers
 
@@ -191,9 +198,11 @@ async function loadDownload() {
     $("dl-limit").value = o.limit;
     renderWorkers();
   }
-  // A sheet or pasted links are read straight away; a channel or search waits for Find videos (it goes online).
+  // A sheet or pasted links are read straight away; a channel or search waits for Find videos (it goes online),
+  // but shows the list its last run had. Either way, with what's done of it.
   if (currentSource() === "sheet" && $("dl-file").value && !dl.rows.size) await scanSheet(true);
   if (currentSource() === "links" && !dl.rows.size) await listLinks();
+  if (["channel", "search"].includes(currentSource()) && !dl.rows.size && !data.has_job) await showLastRun();
   // Show a running download, or the last one the first time the page opens the downloader.
   if (data.running || (data.has_job && !dl.jobShown)) {
     dl.jobShown = true;
@@ -201,12 +210,52 @@ async function loadDownload() {
     watchDownload();
   }
   renderDownloadControls();
+  watchForBrowser();
 }
 
 // Called by showSection when the downloader is hidden: the download goes on, the page stops polling.
 function downloadLeave() {
   dl.watching = false;
   clearTimeout(dl.timer);
+  clearTimeout(dl.idleTimer);
+}
+
+// A video sent from the browser starts a download by itself: show it when it does.
+function watchForBrowser() {
+  clearTimeout(dl.idleTimer);
+  dl.idleTimer = setTimeout(async () => {
+    if ($("downloader").classList.contains("hidden")) return;
+    if (!dl.watching) {
+      try {
+        // Just its id and state. A new id: a download started meanwhile (a short one may be done already).
+        const job = await api("GET", "/api/download/job?rev=1000000000&log=1000000000");
+        if (job.id !== undefined && job.id !== dl.jobId && !dl.watching) showOtherDownload(job);
+      } catch (_) {
+        // the next look will tell
+      }
+    }
+    watchForBrowser();
+  }, 2000);
+}
+
+function showOtherDownload(job) {
+  cancelListing();
+  dl.jobShown = true;
+  dl.partial = false;
+  dl.runRows = null;
+  $("dl-done").classList.add("hidden");
+  dlAlert("");
+  resetJobView();
+  watchDownload();
+  if (job.browser) toast(job.running ? "Downloading videos sent from the browser" : "Downloaded videos sent from the browser");
+}
+
+// Save the settings a moment after they change, for videos sent from the browser.
+function saveSettingsSoon() {
+  clearTimeout(dl.settingsTimer);
+  dl.settingsTimer = setTimeout(() => {
+    api("POST", "/api/download/settings", { output: $("dl-output").value, options: dlOptions() }).catch(() => {});
+  }, 500);
 }
 
 // ---------------------------------------------------------------- the sheet
@@ -264,6 +313,7 @@ async function scanSheet(newFile = false) {
     const names = s.name_column ? `“${s.name_column}”` : "the video's own title";
     $("dl-detected").textContent = `${plural(s.rows.length, "link")} in “${s.url_column}”, named after ${names}`
       + (s.headerless ? ". The sheet has no header row." : ".");
+    await showLastRun();
   } catch (e) {
     setRows([]);
     $("dl-detected").textContent = "Couldn't read this sheet.";
@@ -288,6 +338,7 @@ async function listLinks() {
     if (!s) return;
     setRows(s.rows.map(blankRow));
     $("dl-detected").textContent = `${plural(s.rows.length, "link")}${s.notes.length ? `; ${s.notes.join(", ")}` : ""}.`;
+    await showLastRun();
   } catch (e) {
     setRows([]);
     $("dl-detected").textContent = e.message;
@@ -329,11 +380,53 @@ async function findVideos() {
       dl.lastSearch = { count: s.rows.length, notes: s.notes, filtered };
       $("dl-detected").textContent = searchSummary();
     }
+    await showLastRun();
   } catch (e) {
     setRows([]);
     $("dl-detected").textContent = source === "channel" ? "Couldn't list this channel." : "The search didn't work.";
     dlAlert(e.message);
   }
+  renderDownloadControls();
+}
+
+// What's done of the list on screen: the statuses the last runs recorded in the output folder, and
+// the files already there. After the app restarts, Resume goes on where the last run stopped.
+// With no list yet (a channel or search), the list the last run had.
+async function showLastRun() {
+  if (dl.running || dl.watching) return;
+  const token = dl.scanToken;  // a new list or Start meanwhile: this answer is out of date
+  const listed = dl.rows.size
+    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "" }))
+    : null;
+  let s;
+  try {
+    s = await api("POST", "/api/download/last",
+      { ...sourceChoice(), output: $("dl-output").value, options: dlOptions(), rows: listed });
+  } catch (_) {
+    return;  // the list is still right, just without what's done
+  }
+  if (token !== dl.scanToken || dl.running || dl.watching) return;
+  if (!listed) {
+    if (!s.rows.length) return;
+    setRows(s.rows.map((r) => ({ ...blankRow(r), ...r })));
+    $("dl-detected").textContent = `${plural(s.rows.length, "video")} from the last download. Click Find videos to list again.`;
+  } else {
+    for (const r of s.rows) {
+      const shown = dl.rows.get(r.row);
+      if (shown && shown.url === r.url) Object.assign(shown, r, { name: shown.name, title: shown.title || r.title });
+    }
+    dl.rows.forEach(paintRow);
+    applyFilter();
+    renderStats();
+  }
+  dl.last = s.rows.some((r) => r.status !== "queued") ? s.saved : "";
+  dlAlert(s.other_kind === "video"
+    ? "The last download saved videos, but Save as is set to Audio only, so its videos count as not done. "
+      + "Set Save as to Video to go on with it."
+    : s.other_kind === "audio"
+      ? "The last download saved audio only, but Save as is set to Video, so its audio files count as not done. "
+        + "Set Save as to Audio only to go on with it."
+      : "", true);
   renderDownloadControls();
 }
 
@@ -504,8 +597,18 @@ function renderDownloadControls() {
   $("dl-stop").disabled = dl.stopping;
   $("dl-stop").lastChild.textContent = dl.stopping ? "Stopping…" : "Stop";
   if (!dl.running && !dl.watching && $("dl-done").classList.contains("hidden")) {
-    $("dl-progress-title").textContent = "Ready";
-    $("dl-progress-detail").textContent = dl.rows.size ? `${dl.rows.size} queued` : "";
+    // The list as the last runs left it (e.g. after a restart), or a fresh one.
+    const done = c.downloaded + c.skipped;
+    if (ran) {
+      const when = dl.last ? new Date(dl.last).toLocaleString(undefined,
+        { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+      $("dl-progress-title").textContent = `${done} of ${dl.rows.size} done${when ? ` · last download ${when}` : ""}`;
+      $("dl-progress-detail").textContent = [left && `${left} to do`, c.failed && `${c.failed} failed`,
+        c.not_allowed && `${c.not_allowed} not allowed`].filter(Boolean).join(" · ");
+    } else {
+      $("dl-progress-title").textContent = "Ready";
+      $("dl-progress-detail").textContent = dl.rows.size ? `${dl.rows.size} queued` : "";
+    }
   }
 }
 
@@ -529,6 +632,7 @@ async function startDownload(only = null) {
   resetJobView();
   dl.running = true;
   dl.partial = !!only;
+  dl.last = "";
   dl.runRows = new Set(only || dl.rows.keys());
   for (const r of dl.rows.values()) {
     if (dl.runRows.has(r.row)) Object.assign(r, { status: "queued", done: 0, total: 0, speed: 0, size: 0, duration: 0, detail: "", path: "" });
@@ -568,6 +672,18 @@ async function pollDownload() {
     return;
   }
   if (!dl.watching) return;
+  if (job.id !== undefined && job.id !== dl.jobId) {
+    // A newer download than the one on screen (one from the browser starts as soon as the last ends).
+    const newer = dl.jobId !== null && dl.rev !== -1;
+    dl.jobId = job.id;
+    if (newer) {
+      dl.partial = false;
+      dl.runRows = null;
+      resetJobView();
+      if (job.browser) toast("Downloading videos sent from the browser");
+      return pollDownload();
+    }
+  }
   // Until the sheet is read the job has no rows yet: keep showing the scan.
   // A Resume / Retry runs part of the list: its rows are updated in place, the others stay as they are.
   if (job.total) {
@@ -756,8 +872,15 @@ $("dl-output").addEventListener("change", () => {
 $("dl-workers").addEventListener("input", renderWorkers);
 $("dl-media").addEventListener("click", (e) => {
   const button = e.target.closest("button");
-  if (button && !dl.running) setMedia(button.dataset.media);
+  if (button && !dl.running) {
+    setMedia(button.dataset.media);
+    saveSettingsSoon();
+    if (dl.rows.size) showLastRun();  // what's done depends on it: video files or audio files
+  }
 });
+for (const id of DL_SETTINGS) $(id).addEventListener("change", saveSettingsSoon);
+// Another kind of audio file, or another folder: what's done there.
+for (const id of ["dl-audio-format", "dl-output"]) $(id).addEventListener("change", () => { if (dl.rows.size) showLastRun(); });
 $("dl-start").addEventListener("click", () => startDownload().catch((e) => dlAlert(e.message)));
 $("dl-resume").addEventListener("click", () => startDownload(rowsWith("queued", "cancelled")).catch((e) => dlAlert(e.message)));
 $("dl-retry").addEventListener("click", () => startDownload(rowsWith("failed")).catch((e) => dlAlert(e.message)));

@@ -160,6 +160,72 @@ function toggleMenu(open) {
   $("menu-btn").setAttribute("aria-expanded", String(show));
 }
 
+// ---------------------------------------------------------------- videos from the browser
+
+// The browser extension's Download button sends a video here, and the app asks: video or audio only?
+const asking = { version: null, shown: null, data: null };
+
+// Waits on the server (it answers when a video arrives, or after 25 s), so a click shows at once.
+async function watchAsks() {
+  for (;;) {
+    try {
+      const data = await api("GET", `/api/download/asks${asking.version === null ? "" : `?since=${asking.version}`}`);
+      asking.version = data.version;
+      asking.data = data;
+      renderAsk();
+    } catch (_) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));  // the app is restarting
+    }
+  }
+}
+
+function renderAsk() {
+  const d = asking.data, next = d.asks[0];
+  if (!next) {
+    asking.shown = null;
+    $("ask-dialog").classList.add("hidden");
+    return;
+  }
+  $("ask-more").textContent = `${d.asks.length - 1} more waiting`;
+  $("ask-more").classList.toggle("hidden", d.asks.length < 2);
+  if (asking.shown === next.id) return;
+  asking.shown = next.id;
+  toggleMenu(false);
+  $("ask-title").textContent = next.title || "A video from the browser";
+  $("ask-url").textContent = next.url;
+  $("ask-url").title = next.url;
+  $("ask-video-note").textContent = d.quality === "best" ? "Best quality" : `Up to ${d.quality}p`;
+  $("ask-audio-note").textContent = d.audio_format.toUpperCase();
+  $("ask-folder").textContent = d.folder;
+  $("ask-dialog").classList.remove("hidden");
+  $("ask-video").focus();
+}
+
+// media: "video", "audio", or null for Don't download. The next video waiting, if any, follows.
+async function answerAsk(media) {
+  const id = asking.shown;
+  if (id === null) return;
+  asking.shown = null;
+  $("ask-dialog").classList.add("hidden");
+  try {
+    const r = await api("POST", `/api/download/asks/${id}`, { media });
+    if (r.status === "queued") toast("Queued: it starts when the current download ends");
+    else if (r.status === "already") toast("That one is already downloading");
+    else if (r.status === "started") toast(`Downloading the ${media} into the Downloader's folder`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+// How to install the browser extension (browser-extension/ in the install folder).
+async function showExtensionDialog(open = true) {
+  $("ext-dialog").classList.toggle("hidden", !open);
+  if (!open) return;
+  const ext = await api("GET", "/api/download/extension");
+  $("ext-path").textContent = ext.path;
+  $("ext-open").disabled = !ext.exists;
+}
+
 // ---------------------------------------------------------------- screens
 
 const SECTIONS = ["home", "setup", "labeler", "split-setup", "splitter", "downloader"];
@@ -595,6 +661,20 @@ document.addEventListener("click", () => toggleMenu(false));
 document.querySelectorAll("#theme-switch button").forEach((b) =>
   b.addEventListener("click", () => setTheme(b.dataset.themeChoice)));
 $("menu-update").addEventListener("click", () => checkUpdate(true));
+$("menu-extension").addEventListener("click", () => {
+  toggleMenu(false);
+  showExtensionDialog().catch((e) => toast(e.message, true));
+});
+$("ext-close").addEventListener("click", () => showExtensionDialog(false));
+$("ask-video").addEventListener("click", () => answerAsk("video"));
+$("ask-audio").addEventListener("click", () => answerAsk("audio"));
+$("ask-skip").addEventListener("click", () => answerAsk(null));
+$("ext-dialog").addEventListener("click", (e) => { if (e.target === e.currentTarget) showExtensionDialog(false); });
+$("ext-copy").addEventListener("click", () => {
+  navigator.clipboard.writeText($("ext-path").textContent)
+    .then(() => toast("Folder path copied"), () => toast("Couldn't copy the path", true));
+});
+$("ext-open").addEventListener("click", () => api("POST", "/api/download/extension/reveal").catch((e) => toast(e.message, true)));
 $("setup-update").addEventListener("click", () => checkUpdate(true));
 $("home-update").addEventListener("click", () => checkUpdate(true));
 $("menu-reveal").addEventListener("click", () => {
@@ -639,6 +719,18 @@ $("player").addEventListener("error", () => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (!$("ask-dialog").classList.contains("hidden")) {  // video or audio? has the keys
+    const answer = { v: "video", a: "audio", Escape: null }[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+    if (answer !== undefined && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      answerAsk(answer);
+    }
+    return;
+  }
+  if (!$("ext-dialog").classList.contains("hidden")) {  // the dialog has the keys
+    if (e.key === "Escape") showExtensionDialog(false);
+    return;
+  }
   if (!$("splitter").classList.contains("hidden")) return splitterKey(e);
   if (e.key === "Escape") return toggleMenu(false);
   if (!state || $("labeler").classList.contains("hidden")) return;
@@ -744,3 +836,4 @@ async function start() {
 applyTheme();
 start().catch((e) => toast(e.message, true));
 checkUpdate();
+watchAsks();

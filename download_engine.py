@@ -165,7 +165,7 @@ class EventLogger:
         self.row_number = row_number
 
     def _say(self, message: str) -> None:
-        self.events.log(f"[{self.row_number}] {message.strip()}")
+        self.events.log(f"[{self.row_number}] {ANSI_COLOUR.sub('', message).strip()}")
 
     def debug(self, message: str) -> None:
         if not message.startswith(self.NOISE):
@@ -697,6 +697,33 @@ def existing_download(folder: Path, stem: str, audio: str = "") -> Path | None:
         if is_finished(path, audio):
             return path
     return None
+
+
+def downloads_on_disk(folder: Path, rows: list[VideoRow], audio: str = "") -> dict[int, Path]:
+    """The rows whose finished file is already in the folder (by row number), found the way
+    download_one skips them: by the name the row gets, or by the video id in a title-named file.
+
+    One look at the folder however long the list, where download_one's globs look once per row.
+    """
+    try:
+        files = sorted(path for path in folder.iterdir() if is_finished(path, audio))
+    except OSError:
+        return {}
+    by_stem: dict[str, Path] = {}
+    by_id: dict[str, Path] = {}
+    for path in files:
+        by_stem.setdefault(path.stem.lower(), path)  # Windows file names ignore case
+        tagged = re.search(r"\[([^\[\]]+)\]$", path.stem)  # "Title [id]"
+        if tagged:
+            by_id.setdefault(tagged[1], path)
+    found = {}
+    for row in rows:
+        stem = target_stem(row)
+        ident = "" if stem else file_id(row.url)
+        path = by_stem.get(stem.lower()) if stem else by_id.get(ident) if ident else None
+        if path:
+            found[row.row_number] = path
+    return found
 
 
 def read_previous_report(folder: Path) -> dict[str, tuple[float, str, str | None, str]]:

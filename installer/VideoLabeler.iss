@@ -37,6 +37,9 @@ Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "..\dist\VideoLabeler\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The browser extension, loaded unpacked from here (Settings > Browser download button): a fixed
+; folder outside _internal, so the browser keeps finding it after an update.
+Source: "..\browser-extension\*"; DestDir: "{app}\browser-extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\Video Speaker Labeler"; Filename: "{app}\VideoLabeler.exe"

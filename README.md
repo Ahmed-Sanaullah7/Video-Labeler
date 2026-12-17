@@ -53,7 +53,7 @@ Options:
 | `--output DIR` | Where `<project>_labels.xlsx` is written (default: an `output` folder next to the videos folder) |
 | `--import FILE` | Seed labels from the old sheet (`Video_Name`, `Onscreen_Speaker` = a/b). Existing labels are never overwritten. |
 | `--browser` | Open the app in the web browser instead of its own window. **Browse** buttons still work in a browser on the same PC (they open a Windows picker); you can always type or paste a path instead. |
-| `--port N` | Port of the local server (default 5000) |
+| `--port N` | Port of the local server (default 5000; if it's taken, the next free one of the 10 after it). The browser extension looks on 5000–5009. |
 | `--host 0.0.0.0` | Let other PCs on the network open the app in their browser at `http://<this-pc>:<port>` |
 
 ## Download videos
@@ -76,6 +76,8 @@ The **Settings** panel on the left holds everything below, with **Start download
 4. Pick the **Output folder**. For a sheet you can leave it empty for a `downloads` folder next to the spreadsheet. Click **Start download**. **Stop** ends the run after the chunks that are in flight.
    - **Resume** (after a stop) goes on with the videos that aren't done yet; **Retry failed** tries the failed ones again, and **↻** on a failed row retries just that video. Both use the list on screen, so finished videos keep their status and files are named as before. Half-downloaded YouTube videos continue where they stopped.
    - **Start download** again runs the whole list; videos already in the folder are skipped, so it also picks up where an earlier session left off (for example after closing the app).
+   - **After closing the app** (even in the middle of a download), the list comes back the next time with each video's status: **Downloaded**, **Already there**, **Failed** (with the reason), **Stopped** (the one that was downloading) or **Queued**. The overview line says how far it got and when, e.g. *2 of 6 done · last download 27 Oct, 06:36 pm*, and **Resume** / **Retry failed** carry on from there. A sheet or pasted links are read again as usual; for a channel or search, the list the last run had comes back, and **Find videos** lists it again. The statuses are kept in `_download_state.json` in the output folder (folders from older versions use the last `_download_report.csv`). A video whose file was moved or deleted counts as to do again.
+   - Done means a file of the kind **Save as** picks: with **Audio only**, a video file doesn't count, and the other way round. If the last download saved the other kind, the page says so.
 5. When it's done, **Open in Splitter** opens the Splitter setup with the download folder filled in, to cut the long videos into clips (not shown for audio).
 
 **Dataset** (the tab next to **Videos**) sums up everything in the output folder, across every run: how many videos and audio files, their total length and size, the average length, how many (and how many hours) are reuse-allowed, the licenses, a length breakdown and the top channels. The app keeps what it learns about each video in `_dataset.json` in the folder; videos it knows nothing about are measured once with ffmpeg.
@@ -91,6 +93,28 @@ Notes:
 - Videos are saved as MP4. Double-click a downloaded video in the list to play it.
 - Audio is fetched and converted in a `_audio_parts` folder inside the output folder, then moved up when it's finished. The folder is removed at the end of the run, unless a stopped run left a part to continue.
 - Downloads use [yt-dlp](https://github.com/yt-dlp/yt-dlp). If YouTube changes something and downloads start failing, a newer version of the app usually fixes it.
+
+### Download button in the browser (Chrome and Edge)
+
+A browser extension puts a **Download** button on videos playing in Chrome or Edge (and on the video under the mouse). Clicking it brings the app to the front with a dialog: **Video** or **Audio only**? Pick one and the app's Downloader saves it straight away to its **Output folder**, with its quality, audio format and license box. The app has to be open.
+
+Install it once:
+
+1. In the app, open **⚙ Settings → Browser download button…**. It shows the extension's folder (`browser-extension` in the install folder, or in the repo when running from source), with **Copy** and **Open** buttons.
+2. In the browser, open `edge://extensions` (Edge) or `chrome://extensions` (Chrome) and turn on **Developer mode**.
+3. Click **Load unpacked** and pick that folder.
+
+Using it:
+
+- Play a video: the **Download** button shows at its top right for a few seconds, and whenever the mouse is over the video. Click it and it says **✓ Choose in the app**, or what's wrong (**Open Video Labeler** when the app is closed, **Set up the Downloader** when there's no output folder yet).
+- The app's window comes to the front with the video's title and link and two choices, **Video** (e.g. *Up to 1080p*) and **Audio only** (e.g. *M4A*), plus **Don't download**. Keys: `V`, `A`, `Esc`. Click more videos and they wait their turn in the dialog ("2 more waiting"). When the app runs in a browser tab (`--browser`), the extension switches to that tab instead.
+- After the choice the download starts at once, or waits for the one running now ("Queued"). Videos and audio wait separately: each kind downloads as its own run.
+- Right-click a link (e.g. a thumbnail) or a video and pick **Download video** or **Download audio only**: no dialog, it starts straight away. The toolbar button turns ✓ or ! for a moment.
+- The extension's toolbar popup shows whether the app is connected and where videos go, and has **Download video** / **Download audio** for the tab's video and a switch to hide the button on videos.
+- On a video's own page (YouTube, TikTok, Instagram, Facebook, X, Vimeo, …) the button sends that page. In a feed it sends the post the video belongs to, and for a plain video file it sends the file. Pages that build the video from pieces and show no link to it can't be grabbed: open the post itself and click again.
+- The quality, audio format, license box and folder are the ones on screen in the Downloader (its **Save as** doesn't matter here: you pick in the dialog). They're saved as you change them, not only when you click **Start download**. When the app is showing the Downloader, downloads from the browser appear in its list and log ("Sent from the browser").
+- **Stop** also drops the videos waiting from the browser.
+- Only this extension can send videos to the app: websites (and other extensions) are refused. The app listens on this PC only, on the first free port from 5000 to 5009, where the extension looks for it.
 
 ## Split long videos
 

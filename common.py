@@ -14,6 +14,8 @@ from pathlib import Path
 FROZEN = getattr(sys, "frozen", False)  # running as the installed .exe
 # PyInstaller unpacks the bundled templates/static to sys._MEIPASS.
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+# The install folder (next to VideoLabeler.exe), or the repo when run from source.
+APP_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
 APP_DATA = Path(os.environ.get("APPDATA", Path.home())) / "VideoLabeler"
 if FROZEN:
     # The install folder isn't writable, so keep settings in the user's profile.

@@ -7,20 +7,29 @@ and other sites, a plain HTTP download for direct file links). Videos already in
 the output folder are skipped, so a run can be repeated after adding rows.
 "Only reuse-allowed videos" keeps only videos licensed CC BY, CC BY-SA or CC0.
 Every run writes _download_report.csv and report.txt into the output folder.
+
+The browser extension (browser-extension/) sends videos playing in the browser to
+/grab. Its Download button leaves the choice to the app, which comes to the front and
+asks: video or audio only? (/asks). Its menus say which. Either way the video is
+downloaded at once into the page's output folder with its other settings, or as soon as
+the download running now ends.
 """
 
 from __future__ import annotations
 
+import csv
 import dataclasses
+import json
 import os
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 from flask import Blueprint, abort, jsonify, request
 
 import download_engine as engine
-from common import find_ffmpeg, load_config, update_config
+from common import APP_DIR, find_ffmpeg, load_config, update_config
 
 bp = Blueprint("downloader", __name__, url_prefix="/api/download")
 lock = threading.Lock()
@@ -31,6 +40,14 @@ SOURCES = ("sheet", "links", "channel", "search")
 MAX_WORKERS = 8
 MAX_PER_QUERY = 500
 MAX_LOG = 4000  # lines kept for the activity log
+# Every video's status in the runs started from the page, kept in the output folder as they go:
+# after the app closes (or is closed mid-run), the list shows what's done and Resume goes on.
+STATE_FILE = "_download_state.json"
+STATE_KEYS = ("row", "url", "name", "title", "status", "path", "size", "duration", "detail", "license")
+STATE_EVERY = 2.0  # seconds between writes while a run goes on
+EXTENSION_DIR = APP_DIR / "browser-extension"
+# The extension's id, fixed by the "key" in browser-extension/manifest.json.
+EXTENSION_ID = "pjajididmgcahojcmecnldjemggapfhp"
 DEFAULTS = {"quality": "1080", "workers": 3, "retries": 3, "timeout": 60, "h264": False, "playlists": False,
             "cookies": "", "limit": 0, "reuse_only": False, "media": "video", "audio_format": "m4a"}
 
@@ -148,6 +165,45 @@ def default_output(file: str) -> Path:
     return Path(file.strip().strip('"')).resolve().parent / "downloads"
 
 
+def write_state(folder: Path, state: dict) -> None:
+    try:
+        path = folder / STATE_FILE
+        partial = path.with_name("~" + STATE_FILE)
+        partial.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        partial.replace(path)
+    except OSError:
+        pass  # the next write tries again; the files on disk still tell what's done
+
+
+def read_state(folder: Path) -> dict:
+    """The last runs' statuses in a folder: {"saved", "source", "rows"}. From STATE_FILE, or for a
+    folder from before it existed, the last run's report (no sheet names, no source)."""
+    try:
+        state = json.loads((folder / STATE_FILE).read_text(encoding="utf-8"))
+        if isinstance(state.get("rows"), list):
+            return state
+    except (OSError, ValueError, AttributeError):
+        pass
+    report = folder / engine.REPORT_CSV
+    rows = []
+    try:
+        with report.open(newline="", encoding="utf-8") as handle:
+            for record in csv.DictReader(handle):
+                try:
+                    rows.append({
+                        "row": int(record["row"]), "url": record["url"], "name": "", "title": record.get("title") or "",
+                        "status": record["status"], "path": record.get("file") or "",
+                        "size": int(record.get("size_bytes") or 0), "duration": float(record.get("runtime_seconds") or 0),
+                        "detail": record.get("detail") or "", "license": record.get("license") or "",
+                    })
+                except (KeyError, ValueError):
+                    continue
+        saved = datetime.fromtimestamp(report.stat().st_mtime).isoformat(timespec="seconds")
+    except (OSError, csv.Error):
+        return {"saved": "", "source": "", "rows": []}
+    return {"saved": saved, "source": "", "rows": rows}
+
+
 class PageEvents(engine.Events):
     """Keeps what the engine reports, for the page to poll."""
 
@@ -179,7 +235,12 @@ class DownloadJob:
     the run downloads exactly that; without it the source is read again (a sheet, pasted links).
     """
 
-    def __init__(self, spec: engine.JobSpec, scan: engine.Scan | None = None, only: set[int] | None = None):
+    def __init__(self, spec: engine.JobSpec, scan: engine.Scan | None = None, only: set[int] | None = None,
+                 browser: bool = False):
+        global job_serial
+        job_serial += 1
+        self.id = job_serial  # tells the page a new download started, e.g. one from the browser
+        self.browser = browser  # videos sent from the browser extension
         self.spec = spec
         self.scan = scan
         self.only = only  # Resume / Retry: just these row numbers of the list
@@ -196,7 +257,23 @@ class DownloadJob:
         self.started = time.monotonic()
         self.elapsed = 0.0
         self.data_lock = threading.Lock()
+        self.record = not browser  # the list's progress goes to STATE_FILE (videos from the browser aren't a list)
+        self.kept: dict[int, dict] = {}  # a Resume or Retry: the rest of the list, as recorded before
+        self.saved_at = 0.0
+        self.state_lock = threading.Lock()
         threading.Thread(target=self._run, daemon=True).start()
+
+    def save_state(self, force: bool = False):
+        """Write every video's status to STATE_FILE: at most every STATE_EVERY seconds, unless forced."""
+        if not self.record or (not force and time.monotonic() - self.saved_at < STATE_EVERY):
+            return
+        self.saved_at = time.monotonic()
+        with self.data_lock:
+            rows = {**self.kept, **{n: {k: r[k] for k in STATE_KEYS} for n, r in self.rows.items()}}
+        state = {"saved": datetime.now().isoformat(timespec="seconds"), "source": self.spec.source,
+                 "audio": self.spec.audio, "rows": [rows[n] for n in sorted(rows)]}
+        with self.state_lock:
+            write_state(Path(self.folder), state)
 
     def add_log(self, message: str):
         with self.data_lock:
@@ -215,6 +292,8 @@ class DownloadJob:
             row.update(values, rev=self.rev)
             if finished and row["total"]:
                 row["done"] = row["total"]  # the last progress report can fall just short
+        if "status" in values:
+            self.save_state()
 
     def _run(self):
         try:
@@ -229,8 +308,13 @@ class DownloadJob:
                                             "detail": "", "path": "", "title": r.title, "license": "", "rev": 0}
                              for r in job.rows}
                 self.ffmpeg = job.options.ffmpeg is not None
+            if self.record and self.only is not None:
+                self.kept = {r["row"]: r for r in read_state(Path(self.folder))["rows"]}
+            self.save_state(force=True)
             if self.only is not None:
                 self.add_log(f"Going on with {len(job.rows)} video{'s' if len(job.rows) != 1 else ''} of the list.")
+            if self.browser:
+                self.add_log(f"Sent from the browser: {len(job.rows)} video{'s' if len(job.rows) != 1 else ''}.")
             self.add_log(f"Saving to {self.folder}")
             if self.spec.audio:
                 self.add_log(f"Saving only the audio, as .{self.spec.audio} files.")
@@ -254,7 +338,10 @@ class DownloadJob:
             self.error = f"{type(e).__name__}: {e}"
         finally:
             self.elapsed = time.monotonic() - self.started
+            if self.rows:
+                self.save_state(force=True)
             self.running = False
+            start_grabbed()  # videos sent from the browser while this one ran
 
     def status(self, rev: int = -1, log_from: int = 0) -> dict:
         with self.data_lock:
@@ -264,6 +351,8 @@ class DownloadJob:
             total = len(self.rows)
             current_rev = self.rev
         return {
+            "id": self.id,
+            "browser": self.browser,
             "running": self.running,
             "stopping": self.running and self.cancel.is_set(),
             "folder": self.folder,
@@ -281,11 +370,74 @@ class DownloadJob:
 
 
 job: DownloadJob | None = None
+job_serial = 0
+# Videos sent from the browser while a download runs, each with "video" or "audio":
+# they start as soon as it ends.
+grabbed: list[tuple[engine.VideoRow, str]] = []
+# Videos from the browser's Download button, waiting for the app's question: video or audio only?
+asks: list[dict] = []  # {"id", "url", "title"}
+ask_serial = 0
+asks_changed = threading.Condition()  # the page waits on it (/asks?since=), instead of polling
+asks_version = 0
+# Set by main.py: shows the app's window in front. False when there is none (a browser tab).
+bring_to_front = None
 
 
 def cancel_download():
     if job is not None and job.running:
         job.cancel.set()
+
+
+def grab_folder(cfg: dict) -> Path | None:
+    """Where videos sent from the browser go: the Downloader's output folder."""
+    if cfg.get("download_output"):
+        return Path(cfg["download_output"]).resolve()
+    if cfg.get("download_file"):
+        return default_output(cfg["download_file"])
+    return None
+
+
+def job_media(current: DownloadJob) -> str:
+    return "audio" if current.spec.audio else "video"
+
+
+def start_grabbed() -> None:
+    """Download the videos sent from the browser, unless a download is running (it calls this when it ends).
+
+    One download saves video or audio, so it takes the videos sent the same way as the
+    first one waiting; the others go next.
+    """
+    global job
+    with lock:
+        if not grabbed or (job is not None and job.running):
+            return
+        media = grabbed[0][1]
+        rows = [dataclasses.replace(row, row_number=i)
+                for i, row in enumerate((row for row, m in grabbed if m == media), 1)]
+        grabbed[:] = [(row, m) for row, m in grabbed if m != media]
+        cfg = load_config()
+        folder = grab_folder(cfg)
+        try:
+            options = clean_options(cfg.get("download_options") or {})
+        except ValueError:
+            options = clean_options({})
+        options["media"] = media
+        if folder is None:  # checked when they were sent; only a settings file edited since gets here
+            grabbed.clear()
+            return
+        spec = make_spec({"source": "links", "links": "\n".join(row.url for row in rows)}, options, folder)
+        job = DownloadJob(spec, engine.Scan([], "", None, rows, False), browser=True)
+
+
+def from_extension() -> bool:
+    """A request from the browser extension, on this PC.
+
+    Browsers stamp every POST with the page's origin and no page can fake it, so a
+    website can't start downloads: only the extension's own requests carry its origin.
+    """
+    origin = request.headers.get("Origin", "")
+    return (request.remote_addr in ("127.0.0.1", "::1")
+            and origin in (f"chrome-extension://{EXTENSION_ID}", f"extension://{EXTENSION_ID}"))
 
 
 def error(msg: str, status: int = 400, **extra):
@@ -401,6 +553,75 @@ def api_overview():
         return error(str(e))
 
 
+@bp.post("/last")
+def api_last():
+    """What's done of the list on screen, e.g. after the app restarted: each row's status from the
+    last runs (recorded in the output folder) and whether its file is there now.
+
+    Without "rows" (a channel or search isn't listed again by itself): the list the last run had,
+    if it came from the same kind of source.
+    """
+    data = request.get_json(force=True)
+    output = (data.get("output") or "").strip().strip('"')
+    file = (data.get("file") or "").strip().strip('"')
+    source = data.get("source") or "sheet"
+    if output:
+        folder = Path(output).resolve()
+    elif source == "sheet" and file:
+        folder = default_output(file)
+    else:
+        return jsonify({"saved": "", "rows": []})
+    try:
+        options = clean_options(data.get("options") or {})
+    except (TypeError, ValueError):
+        options = clean_options({})
+    audio = options["audio_format"] if options["media"] == "audio" else ""
+    state = read_state(folder)
+    recorded = {r.get("url"): r for r in state["rows"]}
+    if data.get("rows") is not None:
+        listed = [{"row": int(r.get("row") or i), "url": str(r.get("url") or ""), "name": str(r.get("name") or ""),
+                   "title": str(r.get("title") or "")} for i, r in enumerate(data["rows"], 1)]
+    elif state.get("source") in (source, ""):  # "": an old report, which doesn't say where its list came from
+        listed = [{k: r.get(k) or "" for k in ("row", "url", "name", "title")} for r in state["rows"]]
+    else:
+        listed = []
+    on_disk = engine.downloads_on_disk(
+        folder, [engine.VideoRow(r["row"], r["url"], r["name"] or None) for r in listed], audio)
+    rows = []
+    undone = False  # a video the last runs saved that doesn't count now
+    for item in listed:
+        rec = recorded.get(item["url"]) or {}
+        status = rec.get("status") or "queued"
+        if status == "downloading":
+            status = "cancelled"  # the app closed mid-download: Resume goes on with it
+        path = on_disk.get(item["row"])
+        if path:
+            if status not in ("downloaded", "skipped"):
+                status = "skipped"  # its file is there: Already there
+        elif status in ("downloaded", "skipped"):
+            status = "queued"  # its file is gone (moved, deleted, or saved as the other kind): to do again
+            undone = True
+        same_file = path is not None and rec.get("path") and Path(rec["path"]).name == path.name
+        rows.append({
+            **item, "title": item["title"] or rec.get("title") or "", "status": status,
+            "path": str(path) if path else "", "size": engine.file_size(path) if path else 0,
+            "duration": (rec.get("duration") or 0) if same_file else 0,
+            "detail": (rec.get("detail") or "") if status in ("failed", "not_allowed") else "",
+            "license": rec.get("license") or "",
+        })
+    # Saved as the other kind (video vs audio only), so some of its downloads don't count: say why.
+    last_audio = state.get("audio")
+    if last_audio is None:  # not recorded (a report, or an older record): tell by the files it saved
+        saved = {Path(r["path"]).suffix.lower() for r in state["rows"] if r.get("status") == "downloaded" and r.get("path")}
+        if saved & engine.VIDEO_EXTENSIONS:
+            last_audio = ""
+        elif saved & engine.AUDIO_EXTENSIONS:
+            last_audio = saved.pop().lstrip(".")
+    other_kind = undone and last_audio is not None and bool(last_audio) != bool(audio)
+    return jsonify({"saved": state["saved"], "rows": rows,
+                    "other_kind": ("audio" if last_audio else "video") if other_kind else ""})
+
+
 @bp.get("/job")
 def api_job():
     if job is None:
@@ -410,7 +631,167 @@ def api_job():
 
 @bp.post("/job/stop")
 def api_job_stop():
+    with lock:  # Stop means stop: videos the browser sent meanwhile don't start next
+        dropped = len(grabbed)
+        grabbed.clear()
     cancel_download()
+    if dropped and job is not None:
+        job.add_log(f"Also dropped {dropped} video{'s' if dropped != 1 else ''} sent from the browser.")
+    return jsonify({"ok": True})
+
+
+@bp.post("/settings")
+def api_settings():
+    """The page's output folder and settings as they change: what videos sent from the browser use."""
+    data = request.get_json(force=True)
+    try:
+        options = clean_options(data.get("options") or {})
+    except (TypeError, ValueError) as e:
+        return error(str(e) or "Invalid settings.")
+    update_config(download_output=(data.get("output") or "").strip().strip('"'), download_options=options)
+    return jsonify({"ok": True})
+
+
+@bp.get("/grab")
+def api_grab_info():
+    """For the extension's popup: where videos go, and how."""
+    local_only()
+    cfg = load_config()
+    folder = grab_folder(cfg)
+    options = {**DEFAULTS, **cfg.get("download_options", {})}
+    return jsonify({
+        "ok": True,
+        "folder": str(folder) if folder else "",
+        "media": options["media"],  # for an older extension, whose button has no Video / Audio choice
+        "audio_format": options["audio_format"],
+        "quality": options["quality"],
+        "reuse_only": options["reuse_only"],
+        "running": job is not None and job.running,
+        "waiting": len(grabbed),
+    })
+
+
+def grab_settings() -> tuple[Path, dict]:
+    """The folder and settings videos from the browser use. Raises JobError when they won't do."""
+    cfg = load_config()
+    folder = grab_folder(cfg)
+    if folder is None:
+        raise engine.JobError("Open the app's Downloader and pick an output folder first.")
+    try:
+        return folder, clean_options(cfg.get("download_options") or {})
+    except ValueError as e:
+        raise engine.JobError(f"Check the Downloader's settings: {e}") from e
+
+
+def enqueue(url: str, title: str, media: str) -> str:
+    """Download a video from the browser as "video" or "audio": started, queued or already there."""
+    with lock:
+        running = job is not None and job.running
+        busy = {row.url for row, m in grabbed if m == media}
+        if running and job.browser and job_media(job) == media:
+            busy |= {row["url"] for row in job.rows.values() if row["status"] in ("queued", "downloading")}
+        if url in busy:
+            return "already"
+        grabbed.append((engine.VideoRow(len(grabbed) + 1, url, None, title=title), media))
+    start_grabbed()
+    return "queued" if running else "started"
+
+
+def changed_asks() -> None:
+    global asks_version
+    with asks_changed:
+        asks_version += 1
+        asks_changed.notify_all()
+
+
+@bp.post("/grab")
+def api_grab():
+    """A video sent from the browser. With "media" "video" or "audio" it's downloaded now (with the
+    Downloader's other settings), or as soon as the download running now ends. Without one (the
+    Download button), the app comes to the front and asks which."""
+    if not from_extension():
+        abort(403)
+    data = request.get_json(force=True)
+    url = str(data.get("url") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return error("This video has no link the app can download.")
+    try:
+        folder, _ = grab_settings()
+    except engine.JobError as e:
+        return error(str(e), 409)
+    title = " ".join(str(data.get("title") or "").split())[:200]
+    media = data.get("media")
+    if media in ("video", "audio"):
+        status = enqueue(url, title, media)
+        return jsonify({"ok": True, "status": status, "media": media, "folder": str(folder), "waiting": len(grabbed)})
+    global ask_serial
+    with lock:
+        if not any(a["url"] == url for a in asks):
+            ask_serial += 1
+            asks.append({"id": ask_serial, "url": url, "title": title})
+    changed_asks()
+    shown = bool(bring_to_front and bring_to_front())
+    # window False: the app runs in a browser tab, which the extension brings forward.
+    return jsonify({"ok": True, "status": "ask", "window": shown, "folder": str(folder)})
+
+
+@bp.get("/asks")
+def api_asks():
+    """Videos from the browser waiting for the question. With ?since=<version> the answer waits
+    (up to 25 s) until that changes, so the page hears of a click at once without polling."""
+    local_only()
+    since = request.args.get("since", type=int)
+    if since is not None:
+        with asks_changed:
+            asks_changed.wait_for(lambda: asks_version != since, timeout=25)
+    with lock:
+        waiting = [dict(a) for a in asks]
+    cfg = load_config()
+    folder = grab_folder(cfg)
+    options = {**DEFAULTS, **cfg.get("download_options", {})}
+    return jsonify({
+        "version": asks_version,
+        "asks": waiting,
+        "folder": str(folder) if folder else "",
+        "quality": options["quality"],
+        "audio_format": options["audio_format"],
+    })
+
+
+@bp.post("/asks/<int:ask_id>")
+def api_answer(ask_id):
+    """The answer to the question: {"media": "video" | "audio"}, or none to skip the video."""
+    local_only()
+    data = request.get_json(force=True)
+    with lock:
+        ask = next((a for a in asks if a["id"] == ask_id), None)
+        if ask is not None:
+            asks.remove(ask)
+    changed_asks()
+    if ask is None:
+        return error("That video was already answered.", 404)
+    media = data.get("media")
+    if media not in ("video", "audio"):
+        return jsonify({"ok": True, "status": "skipped"})
+    try:
+        grab_settings()
+    except engine.JobError as e:
+        return error(str(e), 409)
+    return jsonify({"ok": True, "status": enqueue(ask["url"], ask["title"], media), "media": media})
+
+
+@bp.get("/extension")
+def api_extension():
+    """Where the browser extension is, for its setup steps."""
+    return jsonify({"path": str(EXTENSION_DIR), "exists": EXTENSION_DIR.is_dir()})
+
+
+@bp.post("/extension/reveal")
+def api_extension_reveal():
+    local_only()
+    if not EXTENSION_DIR.is_dir():
+        return error(f"The extension folder is missing: {EXTENSION_DIR}")
+    os.startfile(EXTENSION_DIR)
     return jsonify({"ok": True})
 
 

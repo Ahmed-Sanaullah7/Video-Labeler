@@ -106,6 +106,7 @@
       </div>
       <div class="menu-sep"></div>
       <button id="menu-update" class="menu-item" role="menuitem"><svg class="ic"><use href="#i-refresh"/></svg><span>Check for updates</span></button>
+      <button id="menu-extension" class="menu-item" role="menuitem"><svg class="ic"><use href="#i-download"/></svg><span>Browser download button…</span></button>
       <button id="menu-reveal" class="menu-item project-only" role="menuitem"><svg class="ic"><use href="#i-sheet"/></svg><span>Show labels file</span></button>
       <button id="menu-change" class="menu-item project-only" role="menuitem"><svg class="ic"><use href="#i-folder"/></svg><span>Change project…</span></button>
       <button id="menu-split-reveal" class="menu-item split-only" role="menuitem"><svg class="ic"><use href="#i-folder"/></svg><span>Show output folder</span></button>
@@ -792,6 +793,53 @@
     <span><kbd>N</kbd> next unlabeled</span>
   </footer>
 </section>
+
+<div id="ask-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ask-head">
+  <div class="modal-card ask-card">
+    <div class="modal-head">
+      <h2 id="ask-head">Download from the browser</h2>
+      <span id="ask-more" class="badge hidden"></span>
+    </div>
+    <p id="ask-title" class="ask-title"></p>
+    <p id="ask-url" class="ask-url"></p>
+    <div class="ask-choices">
+      <button id="ask-video" class="ask-choice" data-media="video" title="Download the video (V)">
+        <svg class="ic"><use href="#i-video"/></svg><b>Video</b><span id="ask-video-note"></span></button>
+      <button id="ask-audio" class="ask-choice" data-media="audio" title="Download only its sound (A)">
+        <svg class="ic"><use href="#i-volume"/></svg><b>Audio only</b><span id="ask-audio-note"></span></button>
+    </div>
+    <div class="ask-foot">
+      <p class="modal-note">Saving to <span id="ask-folder"></span>. The quality and audio format are set in the Downloader.</p>
+      <button id="ask-skip" class="btn ghost sm" title="Esc">Don't download</button>
+    </div>
+  </div>
+</div>
+
+<div id="ext-dialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ext-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="ext-title">Download button in Chrome and Edge</h2>
+      <button id="ext-close" class="icon-btn" title="Close (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <p class="modal-lead">A browser extension puts a <b>Download</b> button on videos playing in Chrome or Edge.
+      Clicking it brings this app to the front and asks: <b>Video</b> or <b>Audio only</b>? The Downloader then saves
+      it straight away to its output folder, with its quality and audio format. This app has to be open.</p>
+    <ol class="modal-steps">
+      <li>In the browser, open <code>edge://extensions</code> (Edge) or <code>chrome://extensions</code> (Chrome).</li>
+      <li>Turn on <b>Developer mode</b>.</li>
+      <li>Click <b>Load unpacked</b> and pick this folder:
+        <div class="ext-path"><code id="ext-path"></code>
+          <button id="ext-copy" class="btn sm"><svg class="ic"><use href="#i-copy"/></svg>Copy</button>
+          <button id="ext-open" class="btn sm"><svg class="ic"><use href="#i-folder"/></svg>Open</button>
+        </div>
+      </li>
+      <li>Play a video: the <b>Download</b> button shows at its top right. You can also right-click a link or a
+        video and pick <b>Download video</b> or <b>Download audio only</b>.</li>
+    </ol>
+    <p class="modal-note">In a feed (TikTok, Instagram, Facebook, X) the button sends the post the video belongs to.
+      Clicks while a download runs wait for it to finish. The folder stays the same across updates, so you only do this once.</p>
+  </div>
+</div>
 
 <div id="toast" class="toast hidden"><svg class="ic"><use id="toast-icon" href="#i-check"/></svg><span id="toast-text"></span></div>
 

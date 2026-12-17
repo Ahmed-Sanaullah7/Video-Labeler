@@ -936,6 +936,40 @@ input:disabled, select:disabled { opacity: .5; cursor: default; }
 .toast.error .ic { color: #fff; }
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 10px); } }
 
+/* ---------------------------------------------------------------- dialog */
+
+.modal { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 24px; background: rgba(0, 0, 0, .45); }
+.modal-card {
+  width: min(560px, 100%); max-height: 100%; overflow: auto; padding: 18px 20px 20px;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius);
+  box-shadow: var(--shadow-lg); animation: pop .12s ease-out;
+}
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.modal-head h2 { margin: 0; font-size: 15px; }
+.modal-lead { margin: 0 0 12px; color: var(--muted); line-height: 1.5; }
+.modal-steps { margin: 0 0 12px; padding-left: 20px; line-height: 1.55; }
+.modal-steps li { margin-bottom: 6px; }
+.modal-note { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.modal code { padding: 1px 5px; border-radius: var(--radius-sm); background: var(--hover); font-size: 12px; }
+.ext-path { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.ask-card { width: min(500px, 100%); }
+.ask-title { margin: 0 0 4px; font-size: 13.5px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.ask-url { margin: 0 0 14px; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.ask-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+.ask-choice {
+  display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 16px 10px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--panel);
+  color: var(--text); font: inherit; cursor: pointer;
+}
+.ask-choice:hover, .ask-choice:focus-visible { border-color: var(--primary); background: var(--primary-soft); outline: none; }
+.ask-choice .ic { width: 26px; height: 26px; color: var(--primary); }
+.ask-choice b { font-size: 14px; }
+.ask-choice span { color: var(--muted); font-size: 12px; }
+.ask-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ask-foot .modal-note { min-width: 0; overflow-wrap: anywhere; }
+.ask-foot .btn { flex: none; }
+.ext-path code { flex: 1; min-width: 0; padding: 6px 8px; overflow-wrap: anywhere; }
+
 /* ---------------------------------------------------------------- small windows */
 
 @media (max-width: 1200px) {
