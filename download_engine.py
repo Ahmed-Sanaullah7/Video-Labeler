@@ -26,7 +26,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 import pandas as pd
 import requests
 from yt_dlp import YoutubeDL
+from yt_dlp.cookies import YoutubeDLCookieJar, extract_cookies_from_browser
 from yt_dlp.utils import DownloadCancelled, DownloadError, download_range_func
 
 from common import find_ffmpeg, length_breakdown, probe_duration
@@ -192,6 +193,7 @@ class VideoRow:
     name: str | None
     title: str = ""  # from a channel or search listing; only shown, never used as the file name
     clip: tuple[float, float] | None = None  # (start, end) in seconds: save only this part
+    folder: str | None = None  # a subfolder of the output folder to save it in (a sheet's folder column)
 
 
 # --------------------------------------------------------------------------- #
@@ -386,6 +388,7 @@ def extract_rows(
     hyperlinks: dict[tuple[int, str], str],
     clip_columns: tuple[str | None, str | None, str | None] = (None, None, None),
     skipped: list[str] | None = None,
+    folder_column: str | None = None,
 ) -> list[VideoRow]:
     """The rows with a link. With clip_columns (start, end, length), each row is cut to its part;
     a row whose part can't be read is left out, and why goes into `skipped`."""
@@ -412,7 +415,8 @@ def extract_rows(
                 continue
             else:
                 clip = (start, end)
-        rows.append(VideoRow(row_number=index + 1, url=url, name=name or None, clip=clip))
+        folder = folder_name(record.get(folder_column)) if folder_column else None
+        rows.append(VideoRow(row_number=index + 1, url=url, name=name or None, clip=clip, folder=folder))
     return rows
 
 
@@ -509,6 +513,77 @@ class QuietLogger:
     def error(self, message: str) -> None: ...
 
 
+# --------------------------------------------------------------------------- #
+# Cookies from a browser
+# --------------------------------------------------------------------------- #
+# Chrome, Edge and the other Chromium browsers lock their cookie file on Windows
+# while they run, so it can only be read with the browser closed. The cookies are
+# therefore read once - at Start, or the first time a channel is listed - kept in
+# memory (never written to disk) and handed to every video. Later runs try again,
+# and if the browser is open by then, carry on with the cookies read earlier.
+
+BROWSER_NAMES = {"chrome": "Chrome", "edge": "Edge", "firefox": "Firefox", "brave": "Brave",
+                 "opera": "Opera", "vivaldi": "Vivaldi", "chromium": "Chromium"}
+_browser_jars: dict[str, tuple[float, YoutubeDLCookieJar]] = {}  # browser -> (when read, cookies)
+_browser_jars_lock = threading.Lock()
+
+
+class _CookieLogger:
+    """yt-dlp's cookie reader reports through this; the app words its own messages."""
+
+    def debug(self, message: str, *args, **kwargs) -> None: ...
+    info = warning = error = debug
+
+
+def cookie_problem(browser: str, error: Exception) -> str:
+    """What to do when a browser's cookies can't be read, in the app's words."""
+    name = BROWSER_NAMES.get(browser, browser.title())
+    message = ANSI_COLOUR.sub("", str(error)).replace("ERROR: ", "").strip()
+    lower = message.lower()
+    if "could not copy" in lower and "cookie" in lower:
+        return (f"Couldn't read {name}'s cookies: {name} is open, and it keeps them locked while it runs. "
+                f"Close every {name} window (if {name} stays running by the clock, quit it there too), click "
+                f"Start again, and reopen {name} once the download has started: the app keeps the cookies "
+                f"it read until it closes.")
+    if "decrypt" in lower or "app-bound" in lower or "app bound" in lower:
+        return (f"Couldn't read {name}'s cookies: this version of {name} encrypts them so that only {name} "
+                f"itself can read them. Set Cookies from to Not needed, or to another browser you're signed in with.")
+    if "could not find" in lower:
+        return f"Couldn't find {name}'s cookies: is {name} installed, and have you signed in to the site with it?"
+    return f"Couldn't read {name}'s cookies: {message}"
+
+
+def browser_cookies(browser: str, fresh: bool = False) -> tuple[YoutubeDLCookieJar, float]:
+    """A copy of the browser's cookies, and when they were read.
+
+    Read from the browser the first time, or with fresh=True (at the start of a run); otherwise
+    the ones read before. A fresh read that fails falls back to those; with none, it's a JobError
+    that says what to do.
+    """
+    with _browser_jars_lock:
+        cached = _browser_jars.get(browser)
+        if fresh or cached is None:
+            try:
+                jar = extract_cookies_from_browser(browser, logger=_CookieLogger())
+                cached = _browser_jars[browser] = (time.time(), jar)
+            except Exception as error:  # noqa: BLE001 - locked, encrypted, missing: all worded for the user
+                if cached is None:
+                    raise JobError(cookie_problem(browser, error)) from error
+        read_at, jar = cached
+        copy = YoutubeDLCookieJar()  # each downloader its own: they add cookies as they go
+        for cookie in jar:
+            copy.set_cookie(cookie)
+        return copy, read_at
+
+
+def use_browser_cookies(downloader: YoutubeDL, browser: str | None) -> None:
+    """Give a downloader the browser's cookies (see browser_cookies), instead of it reading the
+    browser itself - which fails whenever the browser is open."""
+    if browser:
+        # YoutubeDL.cookiejar is a cached property, first used once a request is made.
+        downloader.__dict__["cookiejar"] = browser_cookies(browser)[0]
+
+
 def list_entries(url: str, limit: int | None, spec: JobSpec) -> tuple[list[dict], dict]:
     """The videos on a channel tab, search or playlist page, without opening each one.
 
@@ -523,11 +598,10 @@ def list_entries(url: str, limit: int | None, spec: JobSpec) -> tuple[list[dict]
         "no_warnings": True,
         "logger": QuietLogger(),
     }
-    if spec.cookies_from_browser:
-        settings["cookiesfrombrowser"] = (spec.cookies_from_browser,)
     if spec.cookies_file:
         settings["cookiefile"] = str(spec.cookies_file)
     with YoutubeDL(settings) as listing:
+        use_browser_cookies(listing, spec.cookies_from_browser)
         info = listing.extract_info(url, download=False)
     if info.get("_type") != "playlist":
         return [info], info
@@ -573,12 +647,11 @@ def tiktok_profile(url: str, spec: JobSpec) -> tuple[str, str, str] | None:
         return None
     settings = {"skip_download": True, "socket_timeout": spec.timeout, "quiet": True,
                 "no_warnings": True, "logger": QuietLogger()}
-    if spec.cookies_from_browser:
-        settings["cookiesfrombrowser"] = (spec.cookies_from_browser,)
     if spec.cookies_file:
         settings["cookiefile"] = str(spec.cookies_file)
     try:
         with YoutubeDL(settings) as reader:
+            use_browser_cookies(reader, spec.cookies_from_browser)
             info = reader.extract_info(url, download=False)
     except DownloadError:
         return None
@@ -701,6 +774,31 @@ def sanitize(name: str, fallback: str) -> str:
     return cleaned[:120].strip() or fallback
 
 
+WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)$", re.IGNORECASE)
+
+
+def folder_name(value: object) -> str | None:
+    """A sheet cell ("Anger", "Love / affection") as one subfolder name ("Love _ affection").
+    None for an empty cell: that row goes in the output folder itself. Never a path: no
+    separators, nothing that is only dots, so it can't lead out of the output folder."""
+    text = str(value if value is not None else "").strip()
+    if not text or text.lower() in ("nan", "none"):
+        return None
+    name = sanitize(text, "")[:80].strip().strip(".").strip()
+    if not name:
+        return None
+    return f"{name}_" if WINDOWS_RESERVED.match(name) else name
+
+
+def index_key(folder: Path, path: Path) -> str:
+    """How the dataset index and the report name a file: its path inside the download folder
+    ("Anger/clip.mp4"); for a file right in the folder that's just its name, as before."""
+    try:
+        return path.resolve().relative_to(folder.resolve()).as_posix()
+    except (ValueError, OSError):
+        return path.name
+
+
 def glob_escape(text: str) -> str:
     return re.sub(r"([\[\]*?])", r"[\1]", text)
 
@@ -773,14 +871,15 @@ def existing_by_id(folder: Path, ident: str, audio: str = "") -> Path | None:
     return None
 
 
-def unique_stem(stem: str, taken: set[str], lock: threading.Lock) -> str:
-    """Reserve a stem so parallel rows with the same title do not collide."""
+def unique_stem(stem: str, taken: set[str], lock: threading.Lock, folder: str | None = None) -> str:
+    """Reserve a stem so parallel rows with the same title do not collide (in the same subfolder)."""
+    prefix = f"{folder}/".lower() if folder else ""
     with lock:
         candidate, counter = stem, 2
-        while candidate.lower() in taken:
+        while prefix + candidate.lower() in taken:
             candidate = f"{stem} ({counter})"
             counter += 1
-        taken.add(candidate.lower())
+        taken.add(prefix + candidate.lower())
         return candidate
 
 
@@ -828,19 +927,28 @@ def downloads_on_disk(folder: Path, rows: list[VideoRow], audio: str = "") -> di
 
     One look at the folder however long the list, where download_one's globs look once per row.
     """
-    try:
-        files = sorted(path for path in folder.iterdir() if is_finished(path, audio))
-    except OSError:
-        return {}
-    by_stem: dict[str, Path] = {}
-    by_id: dict[str, Path] = {}
-    for path in files:
-        by_stem.setdefault(path.stem.lower(), path)  # Windows file names ignore case
-        tagged = re.search(r"\[([^\[\]]+)\]$", path.stem)  # "Title [id]"
-        if tagged:
-            by_id.setdefault(tagged[1], path)
+    looked: dict[str | None, tuple[dict[str, Path], dict[str, Path]]] = {}
+
+    def look(sub: str | None) -> tuple[dict[str, Path], dict[str, Path]]:
+        """The finished files in the folder (or one of its subfolders), by stem and by "[id]" tag."""
+        if sub not in looked:
+            by_stem: dict[str, Path] = {}
+            by_id: dict[str, Path] = {}
+            try:
+                files = sorted(path for path in (folder / sub if sub else folder).iterdir() if is_finished(path, audio))
+            except OSError:
+                files = []
+            for path in files:
+                by_stem.setdefault(path.stem.lower(), path)  # Windows file names ignore case
+                tagged = re.search(r"\[([^\[\]]+)\]$", path.stem)  # "Title [id]"
+                if tagged:
+                    by_id.setdefault(tagged[1], path)
+            looked[sub] = (by_stem, by_id)
+        return looked[sub]
+
     found = {}
     for row in rows:
+        by_stem, by_id = look(row.folder)
         stem = target_stem(row)
         ident = "" if stem else row_id(row)
         path = by_stem.get(stem.lower()) if stem else by_id.get(ident) if ident else None
@@ -863,9 +971,10 @@ def read_previous_report(folder: Path) -> dict[str, tuple[float, str, str | None
     try:
         with report.open(newline="", encoding="utf-8") as handle:
             for record in csv.DictReader(handle):
-                name = Path(record.get("file") or "").name
-                if not name:
+                file = record.get("file") or ""
+                if not file:
                     continue
+                name = index_key(folder, Path(file))
                 try:
                     seconds = float(record.get("runtime_seconds") or 0)
                 except ValueError:
@@ -892,6 +1001,7 @@ class Options:
     ffmpeg: str | None = None  # the ffmpeg executable; None: single-file formats only
     h264_only: bool = False
     cookies_from_browser: str | None = None
+    cookies_read_at: float | None = None  # when the browser's cookies were read (see browser_cookies)
     cookies_file: Path | None = None
     playlists: bool = False
     reuse_only: bool = False  # save only videos whose license allows reuse
@@ -1070,8 +1180,7 @@ def ytdlp_options(
         # --remux-video is a command line option only; through the API it is
         # this post-processor (the "remux_video" key would be ignored).
         settings["postprocessors"] = [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}]
-    if options.cookies_from_browser:
-        settings["cookiesfrombrowser"] = (options.cookies_from_browser,)
+    # Browser cookies: given to the downloader by download_with_ytdlp (see browser_cookies).
     if options.cookies_file:
         settings["cookiefile"] = str(options.cookies_file)
     # The hook is always installed: besides progress it is the only place a
@@ -1137,6 +1246,7 @@ def download_with_ytdlp(
 
         settings["match_filter"] = license_filter
     with YoutubeDL(settings) as downloader:
+        use_browser_cookies(downloader, options.cookies_from_browser)
         info = downloader.extract_info(item.url, download=True)
         if refused:
             raise NotAllowed(refused["license"], refused["title"])
@@ -1250,6 +1360,15 @@ def download_one(
         # Queued but never started: the pool drains these instantly on a Stop.
         return finish(Result(item.row_number, item.url, "cancelled", detail="not started"))
 
+    root = options.output
+    if item.folder:  # the sheet's folder column: everything below happens in that subfolder
+        options = replace(options, output=root / item.folder)
+        try:
+            options.output.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            events.log(f"[{item.row_number}] FAILED: can't create the folder {options.output}: {error}")
+            return finish(Result(item.row_number, item.url, "failed", detail=f"can't create the folder: {error}"))
+
     stem = target_stem(item)
     ident = row_id(item)
     if stem:
@@ -1263,10 +1382,10 @@ def download_one(
         events.log(f"[{item.row_number}] skip, already downloaded: {existing.name}")
         if stem:
             with taken_lock:
-                taken.add(stem.lower())
+                taken.add((f"{item.folder}/" if item.folder else "").lower() + stem.lower())
         # Carry the file's runtime, title and license forward so a rerun's report
         # still describes the whole folder, not just the handful of new videos.
-        duration, title, license_text, channel = known.get(existing.name, (0.0, "", "", ""))
+        duration, title, license_text, channel = known.get(index_key(root, existing), (0.0, "", "", ""))
         if not duration:
             duration = probe_duration(existing, options.ffmpeg)
         return finish(Result(
@@ -1281,7 +1400,7 @@ def download_one(
                              detail="no license information (direct file link)", title=item.title))
 
     if stem:
-        stem = unique_stem(stem, taken, taken_lock)
+        stem = unique_stem(stem, taken, taken_lock, item.folder)
     events.row_started(item)
     events.log(f"[{item.row_number}] {item.url}")
     last_error = ""
@@ -1331,8 +1450,12 @@ def download_one(
                 break
             if is_rate_limited(last_error):
                 delay = RATE_LIMIT_PAUSE * attempt
-                events.log(f"[{item.row_number}] YouTube asked to slow down; waiting {delay}s. If this keeps "
-                           "happening, set Advanced settings > Cookies from to a browser you're signed in to.")
+                advice = ("check you're signed in to YouTube in "
+                          f"{BROWSER_NAMES.get(options.cookies_from_browser, options.cookies_from_browser)}, "
+                          "or lower Parallel downloads" if options.cookies_from_browser
+                          else "set Advanced settings > Cookies from to a browser you're signed in to")
+                events.log(f"[{item.row_number}] YouTube asked to slow down; waiting {delay}s. "
+                           f"If this keeps happening, {advice}.")
             else:
                 delay = 2 ** attempt
                 events.log(f"[{item.row_number}] attempt {attempt} failed; retrying in {delay}s")
@@ -1345,7 +1468,11 @@ def download_one(
                 ))
 
     if any(word in last_error.lower() for word in LOGIN_NEEDED):
-        last_error += " Set Advanced settings > Cookies from to a browser you're signed in to."
+        if options.cookies_from_browser:
+            name = BROWSER_NAMES.get(options.cookies_from_browser, options.cookies_from_browser)
+            last_error += f" The cookies came from {name}: check you're signed in to this site there."
+        else:
+            last_error += " Set Advanced settings > Cookies from to a browser you're signed in to."
     if is_tiktok(item.url) and re.search(r"unsupported url: \S*tiktok\.com/?(\?|$)", last_error, re.IGNORECASE):
         last_error += " The link leads to TikTok's home page: the video was probably deleted or made private."
     events.log(f"[{item.row_number}] FAILED: {last_error[:200]}")
@@ -1486,7 +1613,7 @@ def update_index(folder: Path, results: list[Result]) -> None:
         if result.status not in ON_DISK or not result.path:
             continue
         path = Path(result.path)
-        entry = files.setdefault(path.name, {})
+        entry = files.setdefault(index_key(folder, path), {})
         entry.update(size=file_size(path), url=result.url)
         for key, value in (("duration", result.duration), ("title", result.title),
                            ("license", result.license), ("channel", result.channel)):
@@ -1527,15 +1654,34 @@ def license_group(license_text: str | None) -> str:
     return "Other license"
 
 
+ROOT_FOLDER = "Output folder itself"  # in the Dataset tab's folders: files not in a subfolder
+
+
+def dataset_paths(folder: Path, files: dict[str, dict]) -> list[Path]:
+    """The folder's files, and those in the subfolders downloads were sorted into (by a sheet's
+    folder column). Only subfolders the dataset index names: a download folder such as Downloads
+    may hold unrelated folders, which must not be counted (or measured)."""
+    subfolders = sorted({key.split("/")[0] for key in files if "/" in key}, key=str.lower)
+    paths = []
+    for directory in [folder, *(folder / name for name in subfolders)]:
+        try:
+            paths += sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+    return paths
+
+
 def folder_summary(folder: Path) -> dict:
     """A quick look at a download folder for the home screen: only what's recorded, nothing measured."""
     files = read_index(folder)
     report = read_previous_report(folder)
-    videos = [path for path in folder.iterdir() if is_finished_video(path)]
-    audio = [path for path in folder.iterdir() if is_finished_audio(path)]
+    paths = dataset_paths(folder, files)
+    videos = [path for path in paths if is_finished_video(path)]
+    audio = [path for path in paths if is_finished_audio(path)]
     seconds = 0.0
     for path in videos + audio:
-        seconds += files.get(path.name, {}).get("duration") or report.get(path.name, (0.0,))[0] or 0.0
+        key = index_key(folder, path)
+        seconds += files.get(key, {}).get("duration") or report.get(key, (0.0,))[0] or 0.0
     return {
         "videos": len(videos),
         "audio": len(audio),
@@ -1557,7 +1703,7 @@ def folder_overview(folder: Path, ffmpeg: str | None = None) -> dict:
     report = read_previous_report(folder)
     measured = False
     videos = []
-    for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+    for path in dataset_paths(folder, files):
         if is_finished_video(path):
             kind = "Video"
         elif is_finished_audio(path):
@@ -1565,8 +1711,9 @@ def folder_overview(folder: Path, ffmpeg: str | None = None) -> dict:
         else:
             continue
         size = file_size(path)
-        entry = files.get(path.name, {})
-        reported = report.get(path.name)
+        key = index_key(folder, path)
+        entry = files.get(key, {})
+        reported = report.get(key)
         attribution = read_attribution(path)
         duration = entry.get("duration") if entry.get("size") == size else None
         if not duration and reported:
@@ -1574,7 +1721,7 @@ def folder_overview(folder: Path, ffmpeg: str | None = None) -> dict:
         if not duration:
             duration = probe_duration(path, ffmpeg)
             measured = True
-            files.setdefault(path.name, {}).update(size=size, duration=duration)
+            files.setdefault(key, {}).update(size=size, duration=duration)
         if "license" in entry:
             license_text = entry["license"]
         elif attribution.get("license"):
@@ -1586,7 +1733,7 @@ def folder_overview(folder: Path, ffmpeg: str | None = None) -> dict:
         channel = entry.get("channel") or attribution.get("channel") or (reported[3] if reported else "")
         videos.append({"duration": float(duration or 0), "size": size, "license": license_group(license_text),
                        "reuse": license_text is not None and reuse_allowed(license_text), "channel": channel,
-                       "kind": kind})
+                       "kind": kind, "folder": key.split("/")[0] if "/" in key else ROOT_FOLDER})
     if measured:
         write_index(folder, files)
 
@@ -1618,6 +1765,8 @@ def folder_overview(folder: Path, ffmpeg: str | None = None) -> dict:
         "reuse_seconds": sum(video["duration"] for video in videos if video["reuse"]),
         "licenses": grouped("license"),
         "channels": channels[:10],
+        # The subfolders a sheet's folder column sorted downloads into ("" is the folder itself).
+        "folders": grouped("folder") if any(video["folder"] != ROOT_FOLDER for video in videos) else [],
         "channel_count": len(channels),
         "lengths": length_breakdown([video["duration"] for video in videos], DOWNLOAD_LENGTHS),
     }
@@ -1646,6 +1795,7 @@ class JobSpec:
     sheet: str | int = 0
     url_column: str | None = None       # None: work it out from the sheet
     name_column: str | None = None      # None: work it out; NO_COLUMN: none at all
+    folder_column: str | None = None    # save each row in a subfolder named after this column's value
     output: Path = Path("output")
     quality: str = "1080"
     workers: int = 3
@@ -1671,6 +1821,7 @@ class Scan:
     label: str = ""                     # the channel's name, or the searches
     notes: list[str] = field(default_factory=list)  # e.g. how many videos each tab or search gave
     clip_columns: list[str] = field(default_factory=list)  # a sheet's start and end (or length) columns
+    folder_column: str | None = None    # the column naming each row's subfolder, if one was picked
 
 
 @dataclass
@@ -1762,9 +1913,13 @@ def scan_source(spec: JobSpec) -> Scan:
     if name_column and name_column not in columns:
         raise JobError(f"Column {name_column!r} is not in the sheet. Columns: {columns}")
 
+    folder_column = spec.folder_column or None
+    if folder_column and folder_column not in columns:
+        raise JobError(f"Column {folder_column!r} is not in the sheet. Columns: {columns}")
+
     clip_columns = pick_clip_columns(frame, {url_column, name_column} - {None})
     skipped: list[str] = []
-    rows = extract_rows(frame, url_column, name_column, hyperlinks, clip_columns, skipped)
+    rows = extract_rows(frame, url_column, name_column, hyperlinks, clip_columns, skipped, folder_column)
     if spec.limit:
         rows = rows[: spec.limit]
     if not rows:
@@ -1776,7 +1931,7 @@ def scan_source(spec: JobSpec) -> Scan:
         shown = ", ".join(skipped[:8]) + (f" and {len(skipped) - 8} more" if len(skipped) > 8 else "")
         notes.append(f"left out {shown}: no readable start and end, or the end isn't after the start")
     return Scan(columns, url_column, name_column, rows, headerless, notes=notes,
-                clip_columns=[column for column in clip_columns if column])
+                clip_columns=[column for column in clip_columns if column], folder_column=folder_column)
 
 
 def prepare_job(spec: JobSpec, scan: Scan | None = None) -> PreparedJob:
@@ -1787,6 +1942,11 @@ def prepare_job(spec: JobSpec, scan: Scan | None = None) -> PreparedJob:
     """
     if spec.audio and spec.audio not in AUDIO_FORMATS:
         raise JobError(f"Pick an audio format: {', '.join(AUDIO_FORMATS)}.")
+    # The browser's cookies, read now (or, with the browser open, the ones read earlier this
+    # session): a browser that can't be read stops the run here, not once for every video.
+    cookies_read_at = None
+    if spec.cookies_from_browser:
+        cookies_read_at = browser_cookies(spec.cookies_from_browser, fresh=True)[1]
     ffmpeg = find_ffmpeg()
     if spec.audio and not ffmpeg:
         raise JobError("Saving audio needs ffmpeg, to take the sound out of the videos. "
@@ -1812,6 +1972,7 @@ def prepare_job(spec: JobSpec, scan: Scan | None = None) -> PreparedJob:
         h264_only=spec.h264,
         audio=spec.audio,
         cookies_from_browser=spec.cookies_from_browser,
+        cookies_read_at=cookies_read_at,
         cookies_file=spec.cookies_file,
         playlists=spec.playlists,
         reuse_only=spec.reuse_only,
@@ -1847,6 +2008,10 @@ def job_header_lines(job: PreparedJob) -> list[str]:
         (f"Saving      : audio only, as {spec.audio}    Workers: {job.workers}" if spec.audio
          else f"Quality     : {job.options.quality}    Workers: {job.workers}"),
         *(["Licenses    : only reuse-allowed videos (CC BY, CC BY-SA, CC0)"] if spec.reuse_only else []),
+        *([f"Cookies     : {BROWSER_NAMES.get(spec.cookies_from_browser, spec.cookies_from_browser)}'s, read "
+           f"{datetime.fromtimestamp(job.options.cookies_read_at):%d %b %H:%M}"]
+          if job.options.cookies_read_at else []),
+        *([f"Subfolders  : by {job.scan.folder_column}"] if job.scan.folder_column else []),
     ]
 
 
@@ -1888,10 +2053,12 @@ def run_job(
                 results.append(broken)
 
     results.sort(key=lambda result: result.row_number)
-    try:  # audio's work folder, unless a stopped download left a part to resume
-        (job.folder / AUDIO_WORK).rmdir()
-    except OSError:
-        pass
+    # Audio's work folders (one per subfolder), unless a stopped download left a part to resume.
+    for sub in {"", *(row.folder for row in job.rows if row.folder)}:
+        try:
+            (job.folder / sub / AUDIO_WORK).rmdir()
+        except OSError:
+            pass
     counts = {status: sum(1 for result in results if result.status == status)
               for status in ("downloaded", "skipped", "not_allowed", "failed", "cancelled")}
     elapsed = time.monotonic() - start_clock

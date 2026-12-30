@@ -43,7 +43,7 @@ MAX_LOG = 4000  # lines kept for the activity log
 # Every video's status in the runs started from the page, kept in the output folder as they go:
 # after the app closes (or is closed mid-run), the list shows what's done and Resume goes on.
 STATE_FILE = "_download_state.json"
-STATE_KEYS = ("row", "url", "name", "title", "clip", "status", "path", "size", "duration", "detail", "license")
+STATE_KEYS = ("row", "url", "name", "title", "clip", "folder", "status", "path", "size", "duration", "detail", "license")
 STATE_EVERY = 2.0  # seconds between writes while a run goes on
 EXTENSION_DIR = APP_DIR / "browser-extension"
 # The extension's id, fixed by the "key" in browser-extension/manifest.json.
@@ -123,6 +123,7 @@ def make_spec(data: dict, options: dict, output: Path | None = None) -> engine.J
             # None: let the engine work the column out. NO_COLUMN: name the files after the video titles.
             url_column=data.get("url_column") or None,
             name_column=engine.NO_COLUMN if data.get("name_column") == "-" else data.get("name_column") or None,
+            folder_column=data.get("folder_column") or None,  # None: everything in the output folder itself
         )
     spec.limit = options["limit"] or None
     spec.reuse_only = options["reuse_only"]  # a search uses YouTube's Creative Commons filter for it
@@ -154,7 +155,8 @@ def listed_scan(data: dict) -> engine.Scan:
         if url.startswith(("http://", "https://")):
             number = int(item.get("row") or 0) or len(rows) + 1
             rows.append(engine.VideoRow(number, url, str(item.get("name") or "") or None,
-                                        title=str(item.get("title") or ""), clip=engine.parse_clip(item.get("clip"))))
+                                        title=str(item.get("title") or ""), clip=engine.parse_clip(item.get("clip")),
+                                        folder=engine.folder_name(item.get("folder"))))
     if not rows:
         raise engine.JobError("Click Find videos first.")
     return engine.Scan([], "", None, rows, False)
@@ -304,7 +306,7 @@ class DownloadJob:
                     raise engine.JobError("Nothing left to download in this list.")
             with self.data_lock:
                 self.rows = {r.row_number: {"row": r.row_number, "url": r.url, "name": r.name or "",
-                                            "clip": engine.clip_text(r.clip), "status": "queued",
+                                            "clip": engine.clip_text(r.clip), "folder": r.folder or "", "status": "queued",
                                             "done": 0, "total": 0, "speed": 0.0, "size": 0, "duration": 0.0,
                                             "detail": "", "path": "", "title": r.title, "license": "", "rev": 0}
                              for r in job.rows}
@@ -496,8 +498,9 @@ def api_scan():
         "label": scan.label,
         "notes": scan.notes,
         "rows": [{"row": r.row_number, "url": r.url, "name": r.name or "", "title": r.title,
-                  "clip": engine.clip_text(r.clip)} for r in scan.rows],
+                  "clip": engine.clip_text(r.clip), "folder": r.folder or ""} for r in scan.rows],
         "clip_columns": scan.clip_columns,
+        "folder_column": scan.folder_column or "",
         "default_output": str(default_output(str(spec.excel))) if spec.source == "sheet" else "",
     })
 
@@ -584,14 +587,15 @@ def api_last():
     recorded = {(r.get("url"), r.get("clip") or ""): r for r in state["rows"]}
     if data.get("rows") is not None:
         listed = [{"row": int(r.get("row") or i), "url": str(r.get("url") or ""), "name": str(r.get("name") or ""),
-                   "title": str(r.get("title") or ""), "clip": str(r.get("clip") or "")}
-                  for i, r in enumerate(data["rows"], 1)]
+                   "title": str(r.get("title") or ""), "clip": str(r.get("clip") or ""),
+                   "folder": str(r.get("folder") or "")} for i, r in enumerate(data["rows"], 1)]
     elif state.get("source") in (source, ""):  # "": an old report, which doesn't say where its list came from
-        listed = [{k: r.get(k) or "" for k in ("row", "url", "name", "title", "clip")} for r in state["rows"]]
+        listed = [{k: r.get(k) or "" for k in ("row", "url", "name", "title", "clip", "folder")} for r in state["rows"]]
     else:
         listed = []
     on_disk = engine.downloads_on_disk(folder, [
-        engine.VideoRow(r["row"], r["url"], r["name"] or None, clip=engine.parse_clip(r["clip"])) for r in listed], audio)
+        engine.VideoRow(r["row"], r["url"], r["name"] or None, clip=engine.parse_clip(r["clip"]),
+                        folder=engine.folder_name(r["folder"])) for r in listed], audio)
     rows = []
     undone = False  # a video the last runs saved that doesn't count now
     for item in listed:

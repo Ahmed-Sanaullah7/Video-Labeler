@@ -119,6 +119,7 @@ function sourceChoice() {
   return {
     source: currentSource(),
     file: $("dl-file").value, sheet: $("dl-sheet").value, url_column: $("dl-url").value, name_column: $("dl-name").value,
+    folder_column: $("dl-folder").value,
     links: $("dl-links").value,
     channel: $("dl-channel").value,
     tabs: [...document.querySelectorAll("#dl-tabs input:checked")].map((b) => b.value),
@@ -299,6 +300,7 @@ async function scanSheet(newFile = false) {
     fillSelect($("dl-sheet"), [["", "—"]], "");
     fillSelect($("dl-url"), [["", "Auto-detect"]], "");
     fillSelect($("dl-name"), [["", "Auto-detect"]], "");
+    fillSelect($("dl-folder"), [["", "None"]], "");
   }
   dlAlert("");
   $("dl-done").classList.add("hidden");
@@ -316,14 +318,17 @@ async function scanSheet(newFile = false) {
     fillSelect($("dl-sheet"), s.sheets.length ? s.sheets.map((n) => [n, n]) : [["", "Single sheet"]], s.sheet);
     fillSelect($("dl-url"), [["", "Auto-detect"], ...columns], $("dl-url").value);
     fillSelect($("dl-name"), [["", "Auto-detect"], ["-", "Video title"], ...columns], $("dl-name").value);
+    fillSelect($("dl-folder"), [["", "None"], ...columns], s.folder_column || "");
     $("dl-sheet").disabled = !s.sheets.length;
-    $("dl-url").disabled = $("dl-name").disabled = false;
+    $("dl-url").disabled = $("dl-name").disabled = $("dl-folder").disabled = false;
     $("dl-output").placeholder = `Defaults to ${s.default_output}`;
     setRows(s.rows.map(blankRow));
     const names = s.name_column ? `“${s.name_column}”` : "the video's own title";
     const cut = s.clip_columns.length
       ? `; each cut to “${s.clip_columns[0]}” – “${s.clip_columns[1]}”${s.rows.some((r) => !r.clip) ? " where given" : ""}` : "";
-    $("dl-detected").textContent = `${plural(s.rows.length, "link")} in “${s.url_column}”, named after ${names}${cut}`
+    const folders = s.folder_column
+      ? `; saved in ${plural(new Set(s.rows.map((r) => r.folder).filter(Boolean)).size, "subfolder")} by “${s.folder_column}”` : "";
+    $("dl-detected").textContent = `${plural(s.rows.length, "link")} in “${s.url_column}”, named after ${names}${cut}${folders}`
       + (s.headerless ? ". The sheet has no header row." : ".")
       + (s.notes.length ? ` Note: ${s.notes.join("; ")}.` : "");
     await showLastRun();
@@ -409,7 +414,7 @@ async function showLastRun() {
   if (dl.running || dl.watching) return;
   const token = dl.scanToken;  // a new list or Start meanwhile: this answer is out of date
   const listed = dl.rows.size
-    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "", clip: r.clip || "" }))
+    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "", clip: r.clip || "", folder: r.folder || "" }))
     : null;
   let s;
   try {
@@ -486,7 +491,7 @@ function paintRow(r) {
   const name = r.name || r.title || (r.path ? baseName(r.path) : "");
   const [title, link, detail] = video.firstChild.children;
   const clip = clipText(r.clip);
-  title.textContent = (name || r.url) + (clip ? `  ✂ ${clip}` : "");
+  title.textContent = (r.folder ? `${r.folder} / ` : "") + (name || r.url) + (clip ? `  ✂ ${clip}` : "");
   title.title = r.path || name || r.url;
   link.textContent = r.url;
   link.href = r.url;
@@ -588,7 +593,7 @@ function renderRunProgress() {
 
 function renderDownloadControls() {
   document.querySelectorAll("#downloader .dl-rail-body :is(input, select, button, textarea)").forEach((el) => {
-    if (el.id === "dl-sheet" || el.id === "dl-url" || el.id === "dl-name") {
+    if (["dl-sheet", "dl-url", "dl-name", "dl-folder"].includes(el.id)) {
       if (dl.running) el.disabled = true;
       else if (el.id === "dl-sheet") el.disabled = el.options.length < 2 && !el.value;
       else el.disabled = !dl.rows.size && el.options.length < 2;
@@ -636,7 +641,7 @@ async function startDownload(only = null) {
   // A channel's videos or search results: download exactly the list on screen, don't list again.
   // Resume / Retry do the same for any source, so rows keep their numbers and sheet names.
   const listed = only || ["channel", "search"].includes(currentSource())
-    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "", clip: r.clip || "" }))
+    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "", clip: r.clip || "", folder: r.folder || "" }))
     : undefined;
   cancelListing();
   await api("POST", "/api/download/start",
@@ -812,6 +817,9 @@ async function loadDataset() {
       label: g.name, value: g.seconds || g.count, text: n(g.count, g.seconds), title: fmtLong(g.seconds),
       cls: g.reuse ? "ok" : g.name === "Not recorded" ? "dim" : "warn",
     })) },
+    { title: "Subfolders", rows: (o.folders || []).map((g) => ({
+      label: g.name, value: g.seconds || g.count, text: n(g.count, g.seconds), title: fmtLong(g.seconds),
+    })) },
     { title: "Length", rows: o.lengths.map((g) => ({ label: g.label, value: g.count, text: n(g.count, g.seconds) })) },
     { title: o.channel_count > o.channels.length ? `Top ${o.channels.length} channels` : "Channels",
       rows: o.channels.map((c) => ({ label: c.name, value: c.seconds, text: n(c.count, c.seconds), title: c.name })) },
@@ -847,9 +855,10 @@ $("dl-file").addEventListener("keydown", (e) => { if (e.key === "Enter") e.targe
 $("dl-sheet").addEventListener("change", () => {
   fillSelect($("dl-url"), [["", "Auto-detect"]], "");
   fillSelect($("dl-name"), [["", "Auto-detect"]], "");
+  fillSelect($("dl-folder"), [["", "None"]], "");
   scanSheet();
 });
-["dl-url", "dl-name"].forEach((id) => $(id).addEventListener("change", () => scanSheet()));
+["dl-url", "dl-name", "dl-folder"].forEach((id) => $(id).addEventListener("change", () => scanSheet()));
 $("dl-limit").addEventListener("change", () => {
   if (currentSource() === "sheet") scanSheet();
   if (currentSource() === "links") listLinks();
