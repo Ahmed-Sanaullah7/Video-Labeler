@@ -64,6 +64,16 @@ function fmtDuration(sec) {
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// A row's clip ("535-585": seconds, from the sheet's From and To) as "8:55–9:45".
+function clipText(clip) {
+  const clock = (sec) => {
+    const t = Math.round(sec), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = String(t % 60).padStart(2, "0");
+    return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+  };
+  const [start, end] = String(clip || "").split("-").map(Number);
+  return clip ? `${clock(start)}–${clock(end)}` : "";
+}
 const baseName = (p) => p.split(/[\\/]/).pop();
 
 function dlAlert(msg, warn = false) {
@@ -311,8 +321,11 @@ async function scanSheet(newFile = false) {
     $("dl-output").placeholder = `Defaults to ${s.default_output}`;
     setRows(s.rows.map(blankRow));
     const names = s.name_column ? `“${s.name_column}”` : "the video's own title";
-    $("dl-detected").textContent = `${plural(s.rows.length, "link")} in “${s.url_column}”, named after ${names}`
-      + (s.headerless ? ". The sheet has no header row." : ".");
+    const cut = s.clip_columns.length
+      ? `; each cut to “${s.clip_columns[0]}” – “${s.clip_columns[1]}”${s.rows.some((r) => !r.clip) ? " where given" : ""}` : "";
+    $("dl-detected").textContent = `${plural(s.rows.length, "link")} in “${s.url_column}”, named after ${names}${cut}`
+      + (s.headerless ? ". The sheet has no header row." : ".")
+      + (s.notes.length ? ` Note: ${s.notes.join("; ")}.` : "");
     await showLastRun();
   } catch (e) {
     setRows([]);
@@ -396,7 +409,7 @@ async function showLastRun() {
   if (dl.running || dl.watching) return;
   const token = dl.scanToken;  // a new list or Start meanwhile: this answer is out of date
   const listed = dl.rows.size
-    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "" }))
+    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "", clip: r.clip || "" }))
     : null;
   let s;
   try {
@@ -472,7 +485,8 @@ function paintRow(r) {
   num.firstChild.textContent = r.row;
   const name = r.name || r.title || (r.path ? baseName(r.path) : "");
   const [title, link, detail] = video.firstChild.children;
-  title.textContent = name || r.url;
+  const clip = clipText(r.clip);
+  title.textContent = (name || r.url) + (clip ? `  ✂ ${clip}` : "");
   title.title = r.path || name || r.url;
   link.textContent = r.url;
   link.href = r.url;
@@ -622,7 +636,7 @@ async function startDownload(only = null) {
   // A channel's videos or search results: download exactly the list on screen, don't list again.
   // Resume / Retry do the same for any source, so rows keep their numbers and sheet names.
   const listed = only || ["channel", "search"].includes(currentSource())
-    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "" }))
+    ? [...dl.rows.values()].map((r) => ({ row: r.row, url: r.url, name: r.name || "", title: r.title || "", clip: r.clip || "" }))
     : undefined;
   cancelListing();
   await api("POST", "/api/download/start",

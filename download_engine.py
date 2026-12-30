@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 import pandas as pd
 import requests
 from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadCancelled, DownloadError
+from yt_dlp.utils import DownloadCancelled, DownloadError, download_range_func
 
 from common import find_ffmpeg, length_breakdown, probe_duration
 
@@ -191,6 +191,101 @@ class VideoRow:
     url: str
     name: str | None
     title: str = ""  # from a channel or search listing; only shown, never used as the file name
+    clip: tuple[float, float] | None = None  # (start, end) in seconds: save only this part
+
+
+# --------------------------------------------------------------------------- #
+# Clips: a sheet's From / To (or From / Length) columns
+# --------------------------------------------------------------------------- #
+
+# Headers, lower-cased with everything but letters turned into spaces: "From", "Start time",
+# "Clip start", "Cut from", "End (hh:mm:ss)", "Length", ...
+_CLIP_HEADER = r"^(?:clip |cut |segment )?{words}(?: time| at| point)?(?: (?:s|sec|secs|seconds|hh mm ss|h mm ss|mm ss))?$"
+START_HEADER_RE = re.compile(_CLIP_HEADER.format(words="(?:from|start|begin|in)"))
+END_HEADER_RE = re.compile(_CLIP_HEADER.format(words="(?:to|end|stop|until|out)"))
+LENGTH_HEADER_RE = re.compile(_CLIP_HEADER.format(words="(?:length|duration)"))
+CLIP_COLUMN_SHARE = 0.8  # this much of a column's filled cells must read as times for it to count
+
+_HMS_RE = re.compile(r"^(?:(\d+)\s*(?:days?,?\s*))?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
+_UNITS_RE = re.compile(r"^(?:(\d+(?:\.\d+)?)\s*h)?\s*(?:(\d+(?:\.\d+)?)\s*m(?:in)?)?\s*(?:(\d+(?:\.\d+)?)\s*s(?:ec)?)?$")
+
+
+def parse_time(value: object) -> float | None:
+    """Seconds from a time in a sheet cell, or None if it isn't one.
+
+    Takes what Excel and people write: "1:11:41", "9:10" (minutes:seconds), "535" or "535.5"
+    (seconds), "1h2m3s" / "2m30s" / "90s", and the text pandas makes of a time-formatted cell
+    ("0:08:55", "00:08:55", "0 days 00:08:55", "1900-01-01 01:02:03").
+    """
+    text = str(value if value is not None else "").strip().lower()
+    if not text or text in ("nan", "nat", "none"):
+        return None
+    stamp = re.match(r"^\d{4}-\d{2}-\d{2}[ t](\d+:\d+:\d+(?:\.\d+)?)$", text)
+    if stamp:  # a time Excel stored as a date and time: only the time of day means anything
+        text = stamp[1]
+    match = _HMS_RE.match(text)
+    if match:
+        days, hours, minutes, seconds = match.groups()
+        if float(seconds) >= 60 or (hours is not None and int(minutes) >= 60):
+            return None
+        return int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    match = _UNITS_RE.match(text)
+    if match and any(match.groups()):
+        hours, minutes, seconds = (float(part or 0) for part in match.groups())
+        return hours * 3600 + minutes * 60 + seconds
+    return None
+
+
+def clip_text(clip: tuple[float, float] | None) -> str:
+    """A clip as "start-end" in seconds ("535-585"), the way the page and STATE_FILE carry it."""
+    if not clip:
+        return ""
+    return "-".join(f"{value:g}" for value in clip)
+
+
+def parse_clip(text: object) -> tuple[float, float] | None:
+    """The other way round from clip_text; None for "" or anything that isn't a clip."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*", str(text or ""))
+    if not match:
+        return None
+    start, end = float(match[1]), float(match[2])
+    return (start, end) if end > start else None
+
+
+def clip_label(clip: tuple[float, float]) -> str:
+    """A clip for a file name: "8m55s-9m45s", "1h11m41s-1h12m50s" (no ":", which Windows forbids)."""
+    def part(seconds: float) -> str:
+        whole = int(seconds)
+        hours, rest = divmod(whole, 3600)
+        minutes, secs = divmod(rest, 60)
+        fraction = f"{seconds - whole:.1f}"[1:] if seconds != whole else ""  # ".5"
+        return (f"{hours}h{minutes:02d}m" if hours else f"{minutes}m") + f"{secs:02d}{fraction}s"
+    return f"{part(clip[0])}-{part(clip[1])}"
+
+
+def pick_clip_columns(frame: pd.DataFrame, exclude: set[str]) -> tuple[str | None, str | None, str | None]:
+    """(start, end, length) columns of a sheet that says which part of each video to keep.
+
+    Only columns whose filled cells nearly all read as times: an unrelated "From" column
+    (say, who sent the link) must not turn a plain list into clips.
+    """
+    def times(column: str) -> bool:
+        filled = [value for value in frame[column] if str(value).strip()]
+        return bool(filled) and sum(parse_time(value) is not None for value in filled) >= CLIP_COLUMN_SHARE * len(filled)
+
+    found: dict[str, str] = {}
+    for column in frame.columns:
+        if column in exclude:
+            continue
+        header = re.sub(r"[^a-z]+", " ", str(column).lower()).strip()
+        for kind, pattern in (("start", START_HEADER_RE), ("end", END_HEADER_RE), ("length", LENGTH_HEADER_RE)):
+            if kind not in found and pattern.match(header) and times(column):
+                found[kind] = column
+    if "start" not in found or not ("end" in found or "length" in found):
+        return None, None, None
+    return found["start"], found.get("end"), found.get("length")
 
 
 def read_table(path: Path, sheet: str | int) -> tuple[pd.DataFrame, bool]:
@@ -289,7 +384,12 @@ def extract_rows(
     url_column: str,
     name_column: str | None,
     hyperlinks: dict[tuple[int, str], str],
+    clip_columns: tuple[str | None, str | None, str | None] = (None, None, None),
+    skipped: list[str] | None = None,
 ) -> list[VideoRow]:
+    """The rows with a link. With clip_columns (start, end, length), each row is cut to its part;
+    a row whose part can't be read is left out, and why goes into `skipped`."""
+    start_column, end_column, length_column = clip_columns
     rows: list[VideoRow] = []
     for index, record in enumerate(frame.to_dict("records")):
         url = cell_to_url(str(record.get(url_column, "") or ""))
@@ -297,7 +397,22 @@ def extract_rows(
         if not url:
             continue
         name = str(record.get(name_column, "") or "").strip() if name_column else ""
-        rows.append(VideoRow(row_number=index + 1, url=url, name=name or None))
+        clip = None
+        if start_column:
+            start = parse_time(record.get(start_column))
+            end = parse_time(record.get(end_column)) if end_column else None
+            if end is None and length_column:
+                length = parse_time(record.get(length_column))
+                end = start + length if start is not None and length else None
+            if start is None and end is None:
+                pass  # no times in this row: the whole video
+            elif start is None or end is None or end <= start:
+                if skipped is not None:
+                    skipped.append(f"row {index + 1}")
+                continue
+            else:
+                clip = (start, end)
+        rows.append(VideoRow(row_number=index + 1, url=url, name=name or None, clip=clip))
     return rows
 
 
@@ -613,6 +728,14 @@ def file_id(url: str) -> str:
     return ""
 
 
+def row_id(item: VideoRow) -> str:
+    """The tag a title-named download of this row carries: the video's id, plus the part for a
+    clip ("abc123 8m55s-9m45s"), so two clips of one video, or a clip and the whole video, are
+    different files. "" if the id can't be told from the link."""
+    ident = file_id(item.url)
+    return f"{ident} {clip_label(item.clip)}" if ident and item.clip else ident
+
+
 def video_id(url: str) -> str:
     """The YouTube id in a URL, used to spot an already-downloaded file."""
     parsed = urlparse(url)
@@ -719,7 +842,7 @@ def downloads_on_disk(folder: Path, rows: list[VideoRow], audio: str = "") -> di
     found = {}
     for row in rows:
         stem = target_stem(row)
-        ident = "" if stem else file_id(row.url)
+        ident = "" if stem else row_id(row)
         path = by_stem.get(stem.lower()) if stem else by_id.get(ident) if ident else None
         if path:
             found[row.row_number] = path
@@ -896,13 +1019,16 @@ def ytdlp_options(
     events: Events,
     cancel: threading.Event | None,
     url: str = "",
+    clip: tuple[float, float] | None = None,
 ) -> dict:
     have_ffmpeg = options.ffmpeg is not None
     # No name in the sheet: let yt-dlp use the video's own title, tagged with the
-    # id so a repeat run can still recognise the file. The title is cut at 100
-    # characters: a TikTok or Instagram caption can run to thousands, and Windows
-    # paths can't. (YouTube titles are never longer, so their names are unchanged.)
-    name_template = f"{stem}.%(ext)s" if stem else "%(title).100s [%(id)s].%(ext)s"
+    # id so a repeat run can still recognise the file (and for a clip, its part:
+    # see row_id). The title is cut at 100 characters: a TikTok or Instagram caption
+    # can run to thousands, and Windows paths can't. (YouTube titles are never
+    # longer, so their names are unchanged.)
+    tag = f"%(id)s {clip_label(clip)}" if clip else "%(id)s"
+    name_template = f"{stem}.%(ext)s" if stem else f"%(title).100s [{tag}].%(ext)s"
     folder = options.output / AUDIO_WORK if options.audio else options.output
     settings = {
         "outtmpl": {"default": str(folder / name_template)},
@@ -926,6 +1052,11 @@ def ytdlp_options(
     if have_ffmpeg:
         # Pin the app's own binary so a broken copy earlier on PATH cannot win.
         settings["ffmpeg_location"] = options.ffmpeg
+    if clip:
+        # Only that part comes down (ffmpeg reads just the section), cut where the sheet says:
+        # without re-encoding at the cuts a clip starts at the keyframe before, seconds early.
+        settings["download_ranges"] = download_range_func(None, [clip])
+        settings["force_keyframes_at_cuts"] = True
     if options.audio:
         # Pulls the sound out of whatever came down (and deletes that); a stream
         # already in the format asked for is kept as it is, not re-encoded.
@@ -994,7 +1125,7 @@ def download_with_ytdlp(
     cancel: threading.Event | None = None,
 ) -> Fetched:
     """Download one link. Raises NotAllowed when reuse_only rules the video out."""
-    settings = ytdlp_options(options, stem, item.row_number, events, cancel, item.url)
+    settings = ytdlp_options(options, stem, item.row_number, events, cancel, item.url, item.clip)
     refused: dict = {}
     if options.reuse_only:
         # yt-dlp asks this with the video's details, before downloading anything.
@@ -1018,6 +1149,8 @@ def download_with_ytdlp(
             duration = max(0.0, float(info.get("duration") or 0.0))
         except (TypeError, ValueError):
             duration = 0.0
+        if item.clip:
+            duration = 0.0  # that's the whole video's: download_one measures the clip itself
         path = downloaded_path(downloader, info)
         if options.audio:  # out of the work folder, now it is finished
             path = path.replace(options.output / path.name)
@@ -1118,7 +1251,7 @@ def download_one(
         return finish(Result(item.row_number, item.url, "cancelled", detail="not started"))
 
     stem = target_stem(item)
-    ident = file_id(item.url)
+    ident = row_id(item)
     if stem:
         existing = existing_download(options.output, stem, options.audio)
     elif ident:
@@ -1155,7 +1288,8 @@ def download_one(
 
     for attempt in range(1, options.retries + 1):
         try:
-            if is_direct_file(item.url) and not options.audio:  # for audio, yt-dlp fetches and converts it
+            # For audio or a clip, yt-dlp fetches it (and ffmpeg converts or cuts it).
+            if is_direct_file(item.url) and not options.audio and not item.clip:
                 fetched = download_direct(item, stem, options, events, cancel)
             else:
                 fetched = download_with_ytdlp(item, stem, options, events, cancel)
@@ -1536,6 +1670,7 @@ class Scan:
     headerless: bool
     label: str = ""                     # the channel's name, or the searches
     notes: list[str] = field(default_factory=list)  # e.g. how many videos each tab or search gave
+    clip_columns: list[str] = field(default_factory=list)  # a sheet's start and end (or length) columns
 
 
 @dataclass
@@ -1627,12 +1762,21 @@ def scan_source(spec: JobSpec) -> Scan:
     if name_column and name_column not in columns:
         raise JobError(f"Column {name_column!r} is not in the sheet. Columns: {columns}")
 
-    rows = extract_rows(frame, url_column, name_column, hyperlinks)
+    clip_columns = pick_clip_columns(frame, {url_column, name_column} - {None})
+    skipped: list[str] = []
+    rows = extract_rows(frame, url_column, name_column, hyperlinks, clip_columns, skipped)
     if spec.limit:
         rows = rows[: spec.limit]
     if not rows:
+        if skipped:
+            raise JobError(f"No row has a part to cut that can be read: check the {clip_columns[0]!r} column.")
         raise JobError(f"No links found in column {url_column!r}.")
-    return Scan(columns, url_column, name_column, rows, headerless)
+    notes = []
+    if skipped:
+        shown = ", ".join(skipped[:8]) + (f" and {len(skipped) - 8} more" if len(skipped) > 8 else "")
+        notes.append(f"left out {shown}: no readable start and end, or the end isn't after the start")
+    return Scan(columns, url_column, name_column, rows, headerless, notes=notes,
+                clip_columns=[column for column in clip_columns if column])
 
 
 def prepare_job(spec: JobSpec, scan: Scan | None = None) -> PreparedJob:
@@ -1648,6 +1792,9 @@ def prepare_job(spec: JobSpec, scan: Scan | None = None) -> PreparedJob:
         raise JobError("Saving audio needs ffmpeg, to take the sound out of the videos. "
                        "Install it (or the imageio-ffmpeg package) and try again.")
     scan = scan or scan_source(spec)
+    if not ffmpeg and any(row.clip for row in scan.rows):
+        raise JobError("Cutting the videos to the sheet's From and To needs ffmpeg. "
+                       "Install it (or the imageio-ffmpeg package) and try again.")
 
     folder = spec.output
     try:
